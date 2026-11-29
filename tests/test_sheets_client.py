@@ -8,8 +8,11 @@ the seam — that interface IS the test surface.
 """
 import os
 import re
+import threading
+import time
 import unittest
 from typing import Dict, List
+from unittest import mock
 
 from modules.sheets_client import SheetsClient, SheetsError, strip_id_quote
 
@@ -235,6 +238,43 @@ class AttendanceThroughSeamTests(unittest.TestCase):
         cog = self._cog(store)
         with self.assertRaises(SheetsError):
             cog._mark_attendance_in_sheet("S", "iRacing ID", "S99R9", {10})
+
+
+class ConcurrentExecutionTests(unittest.TestCase):
+    def test_concurrent_requests_never_share_the_connection(self):
+        """Regression: two asyncio.to_thread workers on one client used to
+        interleave records on the single httplib2 TLS connection (SSL:
+        MIXED_HANDSHAKE_AND_NON_HANDSHAKE_DATA). Executes over one client
+        must be serialized."""
+        client = _client({"Users": [["Name"], ["x"]]})
+        state = {"active": 0, "max": 0}
+        accounting = threading.Lock()
+        original = _Call.execute
+
+        def tracked(call_self):
+            with accounting:
+                state["active"] += 1
+                state["max"] = max(state["max"], state["active"])
+            time.sleep(0.01)  # widen the overlap window on the shared socket
+            try:
+                return original(call_self)
+            finally:
+                with accounting:
+                    state["active"] -= 1
+
+        with mock.patch.object(_Call, "execute", tracked):
+            threads = [
+                threading.Thread(target=client.read_rows, args=("sid", "Users"))
+                for _ in range(8)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        self.assertEqual(
+            state["max"], 1, "two threads executed on the shared connection at once"
+        )
 
 
 class RegistrationThroughSeamTests(unittest.TestCase):

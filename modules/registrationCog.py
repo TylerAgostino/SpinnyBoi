@@ -218,12 +218,18 @@ class RegistrationCog(commands.Cog):
         return match_user(users or [], discord_id)
 
     async def _refresh_users_cache(self) -> None:
-        """Refresh the user-list cache off any interaction deadline."""
+        """Refresh the user-list cache off any interaction deadline.
+
+        Fire-and-forget: failures are logged here (keeping the stale
+        cache) so they never surface as "Task exception was never
+        retrieved"."""
         if self._users_refreshing:
             return
         self._users_refreshing = True
         try:
             await self.read_users()
+        except SheetsError as err:
+            logging.error(f"Background user-cache refresh failed: {err}")
         finally:
             self._users_refreshing = False
 

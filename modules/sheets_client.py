@@ -17,6 +17,12 @@ methods raise SheetsError, never a crash at import or construction.
 
 Blocking: all methods are synchronous (googleapiclient is); callers in
 async code use asyncio.to_thread, as the cogs already do.
+
+Thread safety: googleapiclient/httplib2 are NOT thread-safe — one service
+object owns one httplib2.Http connection, and two threads sharing it mix
+bytes on one TLS socket (SSL: MIXED_HANDSHAKE_AND_NON_HANDSHAKE_DATA).
+Since to_thread hands each call a different worker, the client serializes
+every request (and every read-modify-write compound) on one lock.
 """
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ import json
 import logging
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from modules.env_config import env_str
@@ -92,6 +99,10 @@ class SheetsClient:
     def __init__(self, credentials: Optional[Any] = None):
         self._credentials = credentials
         self._service: Optional[Any] = None
+        # Reentrant: public compound ops hold it while _get_service/_run
+        # re-acquire it. Serializes all traffic on this client's single
+        # httplib2 connection (see module docstring).
+        self._lock = threading.RLock()
 
     @classmethod
     def from_env(cls) -> "SheetsClient":
@@ -128,19 +139,19 @@ class SheetsClient:
         self, spreadsheet_id: str, sheet_name: str, record: Dict[str, str]
     ) -> None:
         """Append one record below the existing data, ordered by the tab's headers."""
-        headers, _ = self.read_grid(spreadsheet_id, sheet_name)
-        row = [record.get(header, "") for header in headers]
-        service = self._get_service()
-        try:
-            service.spreadsheets().values().append(
-                spreadsheetId=spreadsheet_id,
-                range=f"'{sheet_name}'!A:Z",
-                valueInputOption="USER_ENTERED",
-                insertDataOption="INSERT_ROWS",
-                body={"values": [row]},
-            ).execute()
-        except HttpError as err:
-            raise SheetsError(f"Google Sheets API error while appending: {err}") from err
+        with self._lock:
+            headers, _ = self.read_grid(spreadsheet_id, sheet_name)
+            row = [record.get(header, "") for header in headers]
+            self._run(
+                self._get_service().spreadsheets().values().append(
+                    spreadsheetId=spreadsheet_id,
+                    range=f"'{sheet_name}'!A:Z",
+                    valueInputOption="USER_ENTERED",
+                    insertDataOption="INSERT_ROWS",
+                    body={"values": [row]},
+                ),
+                "appending",
+            )
 
     def update_record(
         self,
@@ -154,28 +165,28 @@ class SheetsClient:
         (quote- and type-insensitive). Rewrites the full row; cells absent
         from `updates` keep their current value. SheetsError if the key
         column or row is missing."""
-        headers, data_rows = self.read_grid(spreadsheet_id, sheet_name)
-        if key_column not in headers:
-            raise SheetsError(f"Column '{key_column}' not found in sheet '{sheet_name}'.")
-        key_idx = headers.index(key_column)
-        row_num = _find_row(data_rows, key_idx, key_value)
-        if row_num is None:
-            raise SheetsError(
-                f"No row in '{sheet_name}' with {key_column}={key_value}."
+        with self._lock:
+            headers, data_rows = self.read_grid(spreadsheet_id, sheet_name)
+            if key_column not in headers:
+                raise SheetsError(f"Column '{key_column}' not found in sheet '{sheet_name}'.")
+            key_idx = headers.index(key_column)
+            row_num = _find_row(data_rows, key_idx, key_value)
+            if row_num is None:
+                raise SheetsError(
+                    f"No row in '{sheet_name}' with {key_column}={key_value}."
+                )
+            current = _zip_row(headers, data_rows[row_num])
+            merged = {**current, **updates}
+            row = [merged.get(header, "") for header in headers]
+            self._run(
+                self._get_service().spreadsheets().values().update(
+                    spreadsheetId=spreadsheet_id,
+                    range=f"'{sheet_name}'!A{row_num + 2}",
+                    valueInputOption="USER_ENTERED",
+                    body={"values": [row]},
+                ),
+                "updating",
             )
-        current = _zip_row(headers, data_rows[row_num])
-        merged = {**current, **updates}
-        row = [merged.get(header, "") for header in headers]
-        service = self._get_service()
-        try:
-            service.spreadsheets().values().update(
-                spreadsheetId=spreadsheet_id,
-                range=f"'{sheet_name}'!A{row_num + 2}",
-                valueInputOption="USER_ENTERED",
-                body={"values": [row]},
-            ).execute()
-        except HttpError as err:
-            raise SheetsError(f"Google Sheets API error while updating: {err}") from err
 
     def update_column_cells(
         self,
@@ -189,28 +200,26 @@ class SheetsClient:
         number of cells written."""
         if not cell_values:
             return 0
-        headers, _ = self.read_grid(spreadsheet_id, sheet_name)
-        if column_header not in headers:
-            raise SheetsError(
-                f"Column '{column_header}' was not found in sheet headers. "
-                f"Available headers: {headers}"
+        with self._lock:
+            headers, _ = self.read_grid(spreadsheet_id, sheet_name)
+            if column_header not in headers:
+                raise SheetsError(
+                    f"Column '{column_header}' was not found in sheet headers. "
+                    f"Available headers: {headers}"
+                )
+            letter = _col_index_to_letter(headers.index(column_header))
+            data = [
+                {"range": f"'{sheet_name}'!{letter}{row_num}", "values": [[value]]}
+                for row_num, value in sorted(cell_values.items())
+            ]
+            self._run(
+                self._get_service().spreadsheets().values().batchUpdate(
+                    spreadsheetId=spreadsheet_id,
+                    body={"valueInputOption": "USER_ENTERED", "data": data},
+                ),
+                "writing updates",
             )
-        letter = _col_index_to_letter(headers.index(column_header))
-        data = [
-            {"range": f"'{sheet_name}'!{letter}{row_num}", "values": [[value]]}
-            for row_num, value in sorted(cell_values.items())
-        ]
-        service = self._get_service()
-        try:
-            service.spreadsheets().values().batchUpdate(
-                spreadsheetId=spreadsheet_id,
-                body={"valueInputOption": "USER_ENTERED", "data": data},
-            ).execute()
-        except HttpError as err:
-            raise SheetsError(
-                f"Google Sheets API error while writing updates: {err}"
-            ) from err
-        return len(data)
+            return len(data)
 
     # -- google plumbing (private) --------------------------------------
 
@@ -220,23 +229,46 @@ class SheetsClient:
                 "Google Sheets service is not available. Check credentials."
             )
         if self._service is None:
-            try:
-                self._service = build("sheets", "v4", credentials=self._credentials)
-            except Exception as ex:
-                raise SheetsError(f"Error building Google Sheets service: {ex}") from ex
+            with self._lock:
+                if self._service is None:
+                    try:
+                        self._service = build(
+                            "sheets", "v4", credentials=self._credentials
+                        )
+                    except Exception as ex:
+                        raise SheetsError(
+                            f"Error building Google Sheets service: {ex}"
+                        ) from ex
         return self._service
 
+    def _run(self, request, action: str):
+        """Execute one request under the client lock.
+
+        The lock is the fix for the SSL errors (MIXED_HANDSHAKE_AND_NON_
+        HANDSHAKE_DATA / UNEXPECTED_RECORD): concurrent asyncio.to_thread
+        workers sharing this client's single httplib2 connection wrote
+        interleaved records onto one TLS socket. Any failure — API-level
+        or transport — becomes SheetsError, per the module contract.
+        """
+        with self._lock:
+            try:
+                return request.execute()
+            except HttpError as err:
+                raise SheetsError(
+                    f"Google Sheets API error while {action}: {err}"
+                ) from err
+            except Exception as err:
+                raise SheetsError(
+                    f"Google Sheets request failed while {action}: {err}"
+                ) from err
+
     def _get_values(self, spreadsheet_id: str, range_name: str) -> List[List[str]]:
-        service = self._get_service()
-        try:
-            result = (
-                service.spreadsheets()
-                .values()
-                .get(spreadsheetId=spreadsheet_id, range=range_name)
-                .execute()
-            )
-        except HttpError as err:
-            raise SheetsError(f"Google Sheets API error while reading sheet: {err}") from err
+        result = self._run(
+            self._get_service().spreadsheets().values().get(
+                spreadsheetId=spreadsheet_id, range=range_name
+            ),
+            "reading sheet",
+        )
         return result.get("values") or []
 
 

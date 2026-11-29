@@ -143,7 +143,7 @@ class SheetsClient:
             headers, _ = self.read_grid(spreadsheet_id, sheet_name)
             row = [record.get(header, "") for header in headers]
             self._run(
-                self._get_service().spreadsheets().values().append(
+                lambda: self._get_service().spreadsheets().values().append(
                     spreadsheetId=spreadsheet_id,
                     range=f"'{sheet_name}'!A:Z",
                     valueInputOption="USER_ENTERED",
@@ -179,7 +179,7 @@ class SheetsClient:
             merged = {**current, **updates}
             row = [merged.get(header, "") for header in headers]
             self._run(
-                self._get_service().spreadsheets().values().update(
+                lambda: self._get_service().spreadsheets().values().update(
                     spreadsheetId=spreadsheet_id,
                     range=f"'{sheet_name}'!A{row_num + 2}",
                     valueInputOption="USER_ENTERED",
@@ -213,7 +213,7 @@ class SheetsClient:
                 for row_num, value in sorted(cell_values.items())
             ]
             self._run(
-                self._get_service().spreadsheets().values().batchUpdate(
+                lambda: self._get_service().spreadsheets().values().batchUpdate(
                     spreadsheetId=spreadsheet_id,
                     body={"valueInputOption": "USER_ENTERED", "data": data},
                 ),
@@ -241,30 +241,26 @@ class SheetsClient:
                         ) from ex
         return self._service
 
-    def _run(self, request, action: str):
-        """Execute one request under the client lock.
+    def _run(self, make_request, action: str):
+        """Build and execute one request under the client lock.
 
         The lock is the fix for the SSL errors (MIXED_HANDSHAKE_AND_NON_
         HANDSHAKE_DATA / UNEXPECTED_RECORD): concurrent asyncio.to_thread
         workers sharing this client's single httplib2 connection wrote
-        interleaved records onto one TLS socket. Any failure — API-level
-        or transport — becomes SheetsError, per the module contract.
+        interleaved records onto one TLS socket. HttpError becomes
+        SheetsError; anything else passes through, never swallowed.
         """
         with self._lock:
             try:
-                return request.execute()
+                return make_request().execute()
             except HttpError as err:
                 raise SheetsError(
                     f"Google Sheets API error while {action}: {err}"
                 ) from err
-            except Exception as err:
-                raise SheetsError(
-                    f"Google Sheets request failed while {action}: {err}"
-                ) from err
 
     def _get_values(self, spreadsheet_id: str, range_name: str) -> List[List[str]]:
         result = self._run(
-            self._get_service().spreadsheets().values().get(
+            lambda: self._get_service().spreadsheets().values().get(
                 spreadsheetId=spreadsheet_id, range=range_name
             ),
             "reading sheet",

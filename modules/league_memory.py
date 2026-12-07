@@ -29,7 +29,8 @@ Configuration is environment-driven (see ``VectorStoreConfig.from_env``):
                                         keys win on collision)
 
 Indexing is launched as a background task (``LeagueMemory.start_indexing``) so
-it never blocks message handling.
+it never blocks message handling. Pinned posts are always indexed, regardless
+of how far back the history cutoff reaches.
 """
 import asyncio
 import logging
@@ -37,7 +38,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Set, Tuple
 
 import numpy as np
 from strands import tool as strands_tool
@@ -477,7 +478,8 @@ class LeagueMemory:
         return self._embedder
 
     async def index_channels(self, bot_user) -> int:
-        """Read messages inside the history window and embed them.
+        """Read messages inside the history window (plus every pinned post,
+        whatever its age) and embed them.
 
         ``bot_user`` is the discord.py Bot/User. Returns the total number of
         chunks indexed. Errors are logged, not raised, so one bad channel
@@ -547,19 +549,39 @@ class LeagueMemory:
     ) -> List[Tuple[str, str, str]]:
         """Pull ``(author, timestamp, content)`` triples from one channel.
 
-        discord.py walks history newest-first, so when a message falls before
-        ``cutoff`` the walk stops there and older pages are never fetched.
+        Pinned posts are always indexed, no matter how old: pins carry the
+        league rules and announcements that outlive any history window. The
+        history walk is cutoff-bounded — discord.py walks newest-first, so
+        when a message falls before ``cutoff`` the walk stops there and older
+        pages are never fetched; the pins fetch covers exactly those old
+        messages. A pin that also sits inside the window is indexed once.
         """
         messages: List[Tuple[str, str, str]] = []
-        async for m in channel.history(limit=None):
-            if cutoff is not None and not cutoff.includes(m):
-                break
+        seen_ids: Set[int] = set()
+
+        def record(m) -> None:
             if not m.content or not m.content.strip():
-                continue
+                return
             author = m.author.nick if getattr(m.author, "nick", None) else m.author.name
             messages.append(
                 (author, m.created_at.strftime("%Y-%m-%d %H:%M"), m.content)
             )
+
+        try:
+            pins = await channel.pins()
+        except Exception:
+            log.exception("League memory: could not read pins, indexing history only")
+            pins = []
+        for m in pins:
+            seen_ids.add(m.id)
+            record(m)
+
+        async for m in channel.history(limit=None):
+            if cutoff is not None and not cutoff.includes(m):
+                break
+            if m.id in seen_ids:
+                continue
+            record(m)
         return messages
 
     def start_indexing(self, bot_user) -> Optional[asyncio.Task]:

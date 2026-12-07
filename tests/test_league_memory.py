@@ -61,6 +61,7 @@ def make_channel(channel_messages):
 
     channel = MagicMock()
     channel.history = MagicMock(return_value=HistIter(make_channel_messages(channel_messages)))
+    channel.pins = AsyncMock(return_value=[])
     return channel
 
 
@@ -545,8 +546,11 @@ class HistoryCutoffIndexingTests(unittest.IsolatedAsyncioTestCase):
         m.id = message_id
         return m
 
-    def _channel_newest_first(self, specs):
-        """``specs``: [(content, created_at, id)] oldest-first; history walks newest-first."""
+    def _channel_newest_first(self, specs, pins=()):
+        """``specs``: [(content, created_at, id)] oldest-first; history walks newest-first.
+
+        ``pins``: message specs returned by ``channel.pins()``.
+        """
 
         class HistIter:
             def __init__(self, items):
@@ -563,20 +567,23 @@ class HistoryCutoffIndexingTests(unittest.IsolatedAsyncioTestCase):
         iterator = HistIter([self._message(*spec) for spec in reversed(specs)])
         channel = MagicMock()
         channel.history = MagicMock(return_value=iterator)
+        channel.pins = AsyncMock(return_value=[self._message(*spec) for spec in pins])
         return channel, iterator
 
-    def _bot_newest_first(self, specs):
-        channel, iterator = self._channel_newest_first(specs)
+    def _bot_newest_first(self, specs, pins=()):
+        channel, iterator = self._channel_newest_first(specs, pins)
         bot = MagicMock()
         bot.get_channel = MagicMock(return_value=channel)
         return bot, iterator
 
-    def _bot_channels(self, specs_by_id):
+    def _bot_channels(self, specs_by_id, pins_by_id=None):
         """``specs_by_id``: {channel id: oldest-first specs}; one walk per channel."""
         channels = {}
         walks = {}
         for channel_id, specs in specs_by_id.items():
-            channel, iterator = self._channel_newest_first(specs)
+            channel, iterator = self._channel_newest_first(
+                specs, (pins_by_id or {}).get(channel_id, ())
+            )
             channels[channel_id] = channel
             walks[channel_id] = iterator
         bot = MagicMock()
@@ -695,6 +702,47 @@ class HistoryCutoffIndexingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("day 0", indexed)  # neither channel reaches Jan 2
         self.assertEqual(len(walks[111].items), 2)  # id 102 halted ch111's walk
         self.assertEqual(len(walks[222].items), 2)  # Jan 4 halted ch222's walk
+
+    async def test_pinned_messages_are_indexed_regardless_of_cutoff(self):
+        specs = self._jan_messages([2, 3, 4, 5])  # Jan 3 .. Jan 6
+        pin = (
+            "rules: registration closes at qualifying",
+            datetime.datetime(2025, 5, 1, tzinfo=datetime.timezone.utc),
+            55,
+        )
+        bot, walk = self._bot_newest_first(specs, pins=[pin])
+        embedder = StubEmbedder()
+        mem = lm.LeagueMemory(
+            lm.VectorStoreConfig(
+                channel_ids=(123,),
+                history_cutoff=lm.HistoryCutoff(
+                    since=datetime.datetime(2026, 1, 5, tzinfo=datetime.timezone.utc)
+                ),
+            ),
+            embedder=embedder,
+        )
+        self.assertEqual(await mem.index_channels(bot), 2 + 1)  # 2 windowed + the pin
+        indexed = "\n".join(embedder.calls)
+        self.assertIn("rules: registration", indexed)
+        self.assertEqual(len(walk.items), 1)  # old pin must not extend the history walk
+
+    async def test_pin_inside_the_window_is_indexed_once(self):
+        specs = self._jan_messages([1, 2, 3])
+        bot, _walk = self._bot_newest_first(specs, pins=[specs[2]])  # newest msg pinned
+        embedder = StubEmbedder()
+        mem = lm.LeagueMemory(lm.VectorStoreConfig(channel_ids=(123,)), embedder=embedder)
+        self.assertEqual(await mem.index_channels(bot), 3)
+        self.assertEqual(sum("day 2" in c for c in embedder.calls), 1)
+
+    async def test_unreadable_pins_do_not_block_history_indexing(self):
+        channel, _iterator = self._channel_newest_first(self._jan_messages([1, 2]))
+        channel.pins = AsyncMock(side_effect=RuntimeError("missing permissions"))
+        bot = MagicMock()
+        bot.get_channel = MagicMock(return_value=channel)
+        embedder = StubEmbedder()
+        mem = lm.LeagueMemory(lm.VectorStoreConfig(channel_ids=(123,)), embedder=embedder)
+        self.assertEqual(await mem.index_channels(bot), 2)
+        self.assertTrue(mem.indexed)
 
 
 # ---------------------------------------------------------------------------

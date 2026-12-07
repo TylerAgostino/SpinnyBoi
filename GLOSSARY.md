@@ -86,7 +86,8 @@ leverage, locality) follows the `codebase-design` skill.
   `LEAGUE_VECTOR_HISTORY_SINCE_BY_CHANNEL` ("111=365d,222=2026-01-05", the
   form docker compose passes through) or a `LEAGUE_VECTOR_HISTORY_SINCE_<channel_id>`
   key overrides it per channel, so different channels can be indexed to
-  different depths in time.
+  different depths in time. Pinned posts are always indexed regardless of the
+  cutoff — a channel's rules/announcement pins outlive any window.
 - **Web lookup** — live search/fetch adapter (`web_lookup.py`) behind a
   `fetch_json` seam (tests inject doubles); tuned by `WEB_LOOKUP_*` env.
 

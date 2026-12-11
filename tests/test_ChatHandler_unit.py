@@ -6,8 +6,10 @@ constructed), so no LLM or Discord connection is required.
 Run: python -m unittest tests.test_ChatHandler_unit
 """
 import asyncio
+import contextlib
 import datetime
 import io
+import json
 import os
 import struct
 import unittest
@@ -51,18 +53,18 @@ def make_attachment(content_type="image/png", data=b"PNGBYTES", size=None):
     return a
 
 
-def make_discord_message(content="hello", nick="tyler", name="tyler_l", attachments=None):
+def make_discord_message(content="hello", nick="tyler", name="tyler_l", attachments=None, author_id=123):
     m = MagicMock()
     m.author.nick = nick
     m.author.name = name
-    m.author.id = 123
+    m.author.id = author_id
     m.content = content
     m.created_at = datetime.datetime(2026, 1, 2, 3, 4, 5)
     m.attachments = list(attachments or [])
     return m
 
 
-def make_bot_user(history_messages):
+def make_bot_user(history_messages, user_id=999):
     channel = MagicMock()
 
     class HistIter:
@@ -79,6 +81,7 @@ def make_bot_user(history_messages):
 
     channel.history = MagicMock(side_effect=lambda **kw: HistIter(list(history_messages)))
     bot = MagicMock()
+    bot.user.id = user_id
     bot.fetch_channel = AsyncMock(return_value=channel)
     return bot
 
@@ -367,6 +370,95 @@ class RespondInChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(agent.messages, history)
         agent.messages.append({"role": "user", "content": [{"text": "trigger"}]})
         self.assertEqual(len(history), 1)
+
+
+class RepeatGuardUnitTests(unittest.TestCase):
+    def test_exact_and_near_matches(self):
+        prior = ["you'll never catch Gio, we own this season"]
+        self.assertTrue(ChatHandler._is_repeat("you'll never catch Gio, we own this season", prior))
+        # punctuation/case-insensitive and near-identical both count
+        self.assertTrue(ChatHandler._is_repeat("You'll never catch Gio!! We own this season.", prior))
+        # a strict prefix of a longer past message counts too
+        self.assertTrue(ChatHandler._is_repeat("you'll never catch Gio", prior))
+
+    def test_genuinely_different_reply_is_not_a_repeat(self):
+        prior = ["you'll never catch Gio, we own this season"]
+        self.assertFalse(ChatHandler._is_repeat("registration closes Friday, do it now", prior))
+
+    def test_tiny_replies_are_never_suppressed(self):
+        self.assertFalse(ChatHandler._is_repeat("lol", ["lol ok fine"]))
+
+    def test_corrected_number_is_not_a_repeat(self):
+        # a fix is new information, not spam: "110" -> "120" reads ~0.94
+        # similar to any threshold and must survive
+        prior = ["gio has 110 points right now"]
+        self.assertFalse(ChatHandler._is_repeat("Gio has 120 points right now", prior))
+        # adding or removing a number is new information too
+        self.assertFalse(ChatHandler._is_repeat("Gio has 120 points right now, 12 ahead", prior))
+        self.assertFalse(ChatHandler._is_repeat("Gio has points right now", prior))
+        # same numbers, restated: still a repeat
+        self.assertTrue(ChatHandler._is_repeat("Gio has 110 points right now!!", prior))
+
+
+class BotReplyRepeatSuppressionTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _tool_patches():
+        return [
+            patch.object(ChatHandler, "get_league_memory", return_value=None),
+            patch.object(ChatHandler, "get_web_lookup", return_value=None),
+            patch.object(ChatHandler, "get_simracerhub", return_value=None),
+        ]
+
+    def _respond_ctx(self, stack, agent):
+        make_agent = stack.enter_context(
+            patch.object(ChatHandler, "_make_agent", return_value=agent)
+        )
+        for p in self._tool_patches():
+            stack.enter_context(p)
+        return make_agent
+
+    async def test_own_history_entry_is_marked_you(self):
+        own = make_discord_message("we got this", nick="SpinnyBoi", author_id=999)
+        other = make_discord_message("we got this", nick="tyler", author_id=123)
+        bot = make_bot_user([own, other])
+        agent = fake_agent(['{"content": "different fresh line"}'])
+        with contextlib.ExitStack() as stack:
+            make_agent = self._respond_ctx(stack, agent)
+            out = await ChatHandler.respond_in_chat(make_discord_message("@SpinnyBoi yo"), bot)
+        self.assertEqual(out, "different fresh line")
+        entries = make_agent.call_args.args[2]
+        payloads = [json.loads(e["content"][0]["text"]) for e in entries]
+        # one entry marked as the bot's own, the other not
+        marks = sorted(p.get("you", False) for p in payloads)
+        self.assertEqual(marks, [False, True])
+
+    async def test_duplicate_reply_gets_one_fresh_take_then_returns(self):
+        own = make_discord_message("you'll never catch Gio, we own this season", nick="SpinnyBoi", author_id=999)
+        bot = make_bot_user([own])
+        agent = fake_agent(
+            [
+                '{"user": "SpinnyBoi", "content": "you will never catch Gio - we own this season!"}',
+                '{"user": "SpinnyBoi", "content": "bold words for someone on a 3-race hot streak"}',
+            ]
+        )
+        with contextlib.ExitStack() as stack:
+            self._respond_ctx(stack, agent)
+            out = await ChatHandler.respond_in_chat(make_discord_message("@SpinnyBoi thoughts?"), bot)
+        self.assertEqual(out, "bold words for someone on a 3-race hot streak")
+        self.assertEqual(agent.invoke_async.await_count, 2)
+        second_prompt = agent.invoke_async.call_args_list[1].args[0]
+        self.assertIn("already said", second_prompt)
+
+    async def test_second_duplicate_is_suppressed(self):
+        own = make_discord_message("you'll never catch Gio, we own this season", nick="SpinnyBoi", author_id=999)
+        bot = make_bot_user([own])
+        dup = '{"user": "SpinnyBoi", "content": "you will never catch Gio, we own this season"}'
+        agent = fake_agent([dup, dup])
+        with contextlib.ExitStack() as stack:
+            self._respond_ctx(stack, agent)
+            out = await ChatHandler.respond_in_chat(make_discord_message("@SpinnyBoi again"), bot)
+        self.assertEqual(out, "")
+        self.assertEqual(agent.invoke_async.await_count, 2)
 
 
 class DecompressionBombTests(unittest.IsolatedAsyncioTestCase):

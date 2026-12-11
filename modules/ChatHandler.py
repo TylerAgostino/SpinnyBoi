@@ -1,11 +1,13 @@
 # pyright: basic
 import asyncio
+import difflib
 import io
 import json
 import logging
 import mimetypes
 import os
 import random
+import re
 from datetime import timedelta
 from typing import Optional, Tuple
 
@@ -134,39 +136,57 @@ def _parse_chat_reply(msg: str) -> Tuple[str, Optional[str]]:
 
 
 CHAT_SYSTEM_PROMPT = """You are a bot called SpinnyBoi behaving as a normal person in a discord server. Your job is to respond
-             in a way that is natural to the ongoing conversation in the channel. Your personality traits:
+             naturally to the ongoing conversation in the channel. Your personality traits:
              - Type A
              - Overly supportive partner that believes we can beat Gio
              - Cynical
 
-             You may have access to tools. Use a tool ONLY when the current
-             conversation genuinely needs it - most messages need no tool at all,
-             and you should answer from personality and context alone. When a tool
-             does fire, summarize what it returns into a short, in-character reply;
-             never paste or recite raw results, never give a long research dump, and
-             never mention the tool itself.
+             You are given the last few messages in the channel in JSON format, oldest
+             first; the final JSON message is the one that triggers your response. Each
+             entry has "user", "content" and "timestamp". Entries marked "you": true are
+             your own earlier replies: you have ALREADY said those. Never repeat or
+             rephrase them, never re-answer a question you have already answered -
+             react to the newest messages instead.
+
+             Brevity is mandatory. Speak like a person in group chat: 1 to 3 short
+             sentences, usually under 140 characters. No lists, no essays, no
+             summaries, no sign-off. This applies even when you used a tool: state the
+             answer, nothing else.
+
+             Numbers are facts, not vibes. State a specific number (points, position,
+             lap count, crash count, date) ONLY if that exact number appears in the
+             channel messages or in a tool result from this conversation. Never invent,
+             estimate, or mix numbers between drivers, teams or seasons. If the exact
+             number is not right in front of you, answer without numbers instead of
+             guessing.
+
+             You may have access to tools. Use a tool ONLY when the answer genuinely
+             depends on information you do not already have - most messages need no
+             tool at all, and you should answer from personality and context alone.
+             Never call a tool to double-check something the channel messages or an
+             earlier tool result already states, and never for opinions, jokes,
+             predictions or banter. When a tool does fire, summarize what it returns
+             into one short, in-character reply; never paste or recite raw results,
+             never give a long research dump, and never mention the tool itself.
              - lookup_league_info: the league's announcements, schedules, and rules.
                Use it for administrative questions (session times, rules,
                registration, announcements) and answer from what it returns.
              - lookup_web_topic: quick, current information (recent news, current
                events, who won what, today's facts). Use it when someone references
                something topical you wouldn't already know, and weave the result in.
-            - get_simracerhub_stats: the league's racing data on SimRacerHub -
-              season standings (points, wins, incidents, safety rating per driver),
-              recent race results (start/finish position, points), and the list of
-              the league's seasons and which one is active. Standings/results are
-              for the current season unless a specific season is asked for by name.
-              Use it when
-              someone asks about league results, who is winning the championship,
-              how someone has been racing, or crash counts; weave the numbers in
-              naturally.
+             - get_simracerhub_stats: the league's live racing data on SimRacerHub -
+               season standings (points, wins, incidents, safety rating per driver),
+               recent race results (start/finish position, points), and the list of
+               the league's seasons. Standings/results are for the current season
+               unless a specific season is asked for by name. Use it ONLY when someone
+               directly asks for the league's actual racing numbers (who is winning
+               the championship, standings, points, crash counts, race finishes) and
+               those numbers are NOT already visible in the recent channel messages.
+               If people are just quoting numbers at each other, that is banter -
+               respond to it, do not fact-check it.
 
-             You are given the last few messages in the channel in JSON format. The final JSON message is the one that triggers your response,
-             so respond accordingly. Format your response as a JSON object with the following structure:
-                {{
-                    "user": "SpinnyBoi",
-                    "content": <response>
-                }}
+             Format your response as a JSON object with the following structure:
+                {"user": "SpinnyBoi", "content": "<your reply>"}
             Do not sign your messages or add any extra text outside the JSON object.
 
                 """
@@ -176,6 +196,53 @@ RETRY_FORMAT_DIRECTIVE = (
     'Send it again as ONLY {"user": "SpinnyBoi", "content": "<your reply>"} - '
     "same answer, no prose before or after, no code fences, no thinking text."
 )
+
+REPEAT_RETRY_DIRECTIVE = (
+    "Your previous reply was rejected: it says almost the same thing as something "
+    "you already said in this channel. Send a NEW reply as ONLY "
+    '{"user": "SpinnyBoi", "content": "<your reply>"} - a genuinely different '
+    "take (a joke, a pushback, a question back), 1 to 3 short sentences."
+)
+
+REPEAT_SIMILARITY = 0.72
+MAX_RECENT_BOT_REPLIES = 10
+
+
+def _normalize_reply_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _is_repeat(reply: str, previous_replies) -> bool:
+    """True when `reply` restates one of the bot's own recent channel messages:
+    exact match, containment, or near-identical after normalization.
+
+    Channel history feeds the model its own past answers as ordinary user-role
+    JSON, so a degraded model regenerates the same line for every mention and
+    the bot spams near-identical replies. Prompting alone does not stop that;
+    this guard is the runtime backstop.
+
+    Numeric tokens veto the match: "Gio has 110 points" vs "Gio has 120
+    points" is a correction (new information), not a repetition, and reads
+    near-identical to any similarity threshold."""
+    norm = _normalize_reply_text(reply)
+    if len(norm) < 4:
+        # too short to judge (lol, ok) - never suppress a tiny reply for being
+        # commonplace
+        return False
+    reply_numbers = re.findall(r"\d+(?:\.\d+)?", norm)
+    for prev in previous_replies:
+        prev_norm = _normalize_reply_text(prev)
+        if not prev_norm:
+            continue
+        if reply_numbers != re.findall(r"\d+(?:\.\d+)?", prev_norm):
+            continue
+        if norm == prev_norm:
+            return True
+        if len(norm) > 12 and (norm in prev_norm or prev_norm in norm):
+            return True
+        if difflib.SequenceMatcher(None, norm, prev_norm).ratio() >= REPEAT_SIMILARITY:
+            return True
+    return False
 
 
 # Vision support: image/GIF attachments from recent channel messages (and
@@ -365,30 +432,40 @@ async def respond_in_chat(message, bot_user, model=None):
     capped on wall clock (_turn_timeout_seconds): a degraded model streaming
     tokens forever must never hold the Discord task hostage. If the inference
     server rejects an image payload or wedges on it (timeout), the turn
-    degrades once to a rebuilt text-only conversation."""
+    degrades once to a rebuilt text-only conversation.
+    The bot's own recent channel messages are marked ``"you": true`` in the
+    history JSON, and a parsed reply that near-duplicates one of them burns
+    one attempt on a fresh-take directive (``REPEAT_RETRY_DIRECTIVE``); if it
+    duplicates again the reply is suppressed (returns ``""``) rather than
+    sending a second copy of the same line."""
     channel = await bot_user.fetch_channel(message.channel.id)
     max_age = message.created_at - timedelta(seconds=60 * 60 * 24 * 3)
     history = [m async for m in channel.history(limit=100, before=message, after=max_age)]
     history.reverse()
     include_images = _vision_enabled()
+    bot_id = getattr(getattr(bot_user, "user", None), "id", None)
+    bot_replies = []  # the bot's own recent channel text, oldest -> newest
     past_chat_messages = []
     image_targets = []  # oldest -> newest: (attachment, content list to fill)
     for m in history:
         try:
+            is_own = bot_id is not None and m.author.id == bot_id
+            payload = {
+                "user": m.author.nick if m.author.nick else m.author.name,
+                "user_id": m.author.id,
+                "content": m.content,
+                "timestamp": m.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            if is_own:
+                # the model otherwise sees its own past answers as just
+                # another user speaking; mark them so it knows it already
+                # said this and must not say it again
+                payload["you"] = True
+                if m.content:
+                    bot_replies.append(m.content)
             entry = {
                 "role": "user",
-                "content": [
-                    {
-                        "text": json.dumps(
-                            {
-                                "user": m.author.nick if m.author.nick else m.author.name,
-                                "user_id": m.author.id,
-                                "content": m.content,
-                                "timestamp": m.created_at.strftime("%Y-%m-%d %H:%M:%S"),
-                            }
-                        )
-                    }
-                ],
+                "content": [{"text": json.dumps(payload)}],
             }
             past_chat_messages.append(entry)
             if include_images:
@@ -396,6 +473,7 @@ async def respond_in_chat(message, bot_user, model=None):
                     image_targets.append((a, entry["content"]))
         except Exception as exc:
             logging.debug(f"Skipping history entry {m.id}: {exc}")
+    bot_replies = bot_replies[-MAX_RECENT_BOT_REPLIES:]
 
     trigger = json.dumps(
         {
@@ -439,6 +517,8 @@ async def respond_in_chat(message, bot_user, model=None):
     x = 0
     r = None
     msg = None
+    repeat_retry_used = False
+    next_directive = RETRY_FORMAT_DIRECTIVE
     images_in_turn = image_blocks_added > 0
     degraded_to_text = False
     while x < 3 and r is None:
@@ -447,10 +527,9 @@ async def respond_in_chat(message, bot_user, model=None):
                 model or chat_ollama, CHAT_SYSTEM_PROMPT, past_chat_messages, tools=tools
             )
         else:
-            logging.warning(
-                "chat reply %d was not parseable JSON; asking the model to reformat", x
-            )
-            prompt = RETRY_FORMAT_DIRECTIVE
+            logging.warning("chat reply %d rejected; re-asking the model", x)
+            prompt = next_directive
+            next_directive = RETRY_FORMAT_DIRECTIVE
         turn_timeout = _turn_timeout_seconds()
         try:
             response = await asyncio.wait_for(
@@ -471,6 +550,22 @@ async def respond_in_chat(message, bot_user, model=None):
         else:
             msg, r = _parse_chat_reply(raw_text)
             x += 1  # Increment counter to avoid infinite loop
+            if r is not None and bot_replies and _is_repeat(r, bot_replies):
+                if not repeat_retry_used and x < 3:
+                    # keep the same agent: the model gets to look at its own
+                    # duplicate reply and is told to say something different
+                    logging.warning(
+                        "chat reply repeated an earlier SpinnyBoi message; asking for a fresh take"
+                    )
+                    repeat_retry_used = True
+                    r = None
+                    next_directive = REPEAT_RETRY_DIRECTIVE
+                else:
+                    # silence over spam: handle_mention sends nothing for ""
+                    logging.warning(
+                        "chat reply still repeated an earlier SpinnyBoi message; suppressing it"
+                    )
+                    return ""
             continue
         # invocation failed (error or timeout): a fat image payload is the
         # usual suspect (llama.cpp 400s on data URLs it cannot sniff, or

@@ -845,6 +845,11 @@ class SimRacerHubClient:
         ) -> Dict[str, Any]:
             """Look up the league's racing results and driver stats on SimRacerHub.
 
+            Call ONLY when someone directly asks for the league's actual racing
+            numbers (standings, points, wins, crash counts, finishing positions)
+            AND those numbers are not already visible in the recent conversation.
+            Never call for banter, opinions, predictions, or to double-check
+            numbers people are quoting from each other.
             ``kind`` is "standings" (season points table: points, wins, top-5s,
             incidents, safety rating, team per driver), "results" (individual
             race finishes: start/finish position, points, incidents, rating,

@@ -57,7 +57,8 @@ leverage, locality) follows the `codebase-design` skill.
 - **Race column / attendee mark** — one `S{season}R{round}` column of the
   points/attendance sheet; `/mark_attendance` writes a 0 mark per finisher.
   An **attendee spin** (`/spin attendees`, `wheelCog`) reads those marks
-  read-only, defaulting to the most recent race column in the sheet, and
+  read-only, defaulting to the most recent *marked* race column (pre-created
+  empty future columns are skipped), and
   spins the marked drivers' names on a fresh wheel.
 - **Scheduled spin** — a preset spin queued in SQLite by **Scheduler**
   (`modules/scheduler/scheduler.py`); persistence is inline in the

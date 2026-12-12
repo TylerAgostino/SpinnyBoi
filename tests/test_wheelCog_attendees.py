@@ -48,35 +48,54 @@ class AttendanceColumnTests(unittest.TestCase):
 
 
 class ResolveColumnTests(unittest.TestCase):
-    def test_default_is_most_recent_across_seasons(self):
-        self.assertEqual(_resolve_attendee_column(HEADERS), "S16R10")
+    # Marks: S15R3 and S16R1 marked, S16R10 is a pre-created future column.
+    ROWS = [
+        ["Alice", "10", "0", "", "x"],
+        ["Bob", "11", "", "", ""],
+    ]
 
-    def test_season_only_picks_latest_round_of_season(self):
-        self.assertEqual(_resolve_attendee_column(HEADERS, season=15), "S15R3")
+    def test_default_skips_pre_created_future_column(self):
+        self.assertEqual(_resolve_attendee_column(HEADERS, self.ROWS), "S16R1")
 
-    def test_season_and_round_pick_exact_column(self):
+    def test_default_skips_season_with_no_marks_yet(self):
+        # S16 columns exist but nothing marked: the newest real race is S15R3.
+        rows = [["Alice", "10", "", "", "x"]]
+        self.assertEqual(_resolve_attendee_column(HEADERS, rows), "S15R3")
+
+    def test_season_only_skips_future_round_columns(self):
         self.assertEqual(
-            _resolve_attendee_column(HEADERS, season=16, round_number=1), "S16R1"
+            _resolve_attendee_column(HEADERS, self.ROWS, season=16), "S16R1"
         )
+
+    def test_season_and_round_pick_exact_column_even_unmarked(self):
+        self.assertEqual(
+            _resolve_attendee_column(HEADERS, self.ROWS, season=16, round_number=10),
+            "S16R10",
+        )
+
+    def test_nothing_marked_anywhere_is_user_error(self):
+        with self.assertRaises(WheelUserError) as caught:
+            _resolve_attendee_column(HEADERS, [["Alice", "10", "", "", ""]])
+        self.assertIn("mark_attendance", str(caught.exception))
 
     def test_round_without_season_rejected(self):
         with self.assertRaises(WheelUserError) as caught:
-            _resolve_attendee_column(HEADERS, round_number=2)
+            _resolve_attendee_column(HEADERS, self.ROWS, round_number=2)
         self.assertIn("season", str(caught.exception))
 
     def test_unknown_season_lists_available(self):
         with self.assertRaises(WheelUserError) as caught:
-            _resolve_attendee_column(HEADERS, season=99)
+            _resolve_attendee_column(HEADERS, self.ROWS, season=99)
         self.assertIn("15, 16", str(caught.exception))
 
     def test_unknown_round_lists_season_rounds(self):
         with self.assertRaises(WheelUserError) as caught:
-            _resolve_attendee_column(HEADERS, season=16, round_number=9)
+            _resolve_attendee_column(HEADERS, self.ROWS, season=16, round_number=9)
         self.assertIn("1, 10", str(caught.exception))
 
     def test_no_race_columns_reports_headers(self):
         with self.assertRaises(WheelUserError) as caught:
-            _resolve_attendee_column(["Name", "Points"])
+            _resolve_attendee_column(["Name", "Points"], [])
         self.assertIn("Name, Points", str(caught.exception))
 
 

@@ -211,13 +211,24 @@ def _attendance_columns(headers):
     return columns
 
 
-def _resolve_attendee_column(headers, season=None, round_number=None):
+def _column_has_marks(headers, data_rows, race_column):
+    """True when any row carries a non-blank mark in `race_column`."""
+    idx = headers.index(race_column)
+    return any(
+        len(row) > idx and row[idx] is not None and str(row[idx]).strip()
+        for row in data_rows
+    )
+
+
+def _resolve_attendee_column(headers, data_rows, season=None, round_number=None):
     """Pick the race column to spin attendees from.
 
-    No options: the most recent race (max season, then round) in the sheet.
-    Season only: the most recent round of that season. Season and round:
-    that exact column. A round without a season is rejected — which season's
-    round would otherwise be a guess.
+    No options: the most recent race (max season, then round) that has any
+    marks in the sheet. Season only: the most recent marked round of that
+    season. Staff commonly pre-create future round columns — an empty
+    column is not a race that has happened, so the defaults skip past them.
+    Season and round: that exact column, marked or not. A round without a
+    season is rejected — which season's round would otherwise be a guess.
 
     Raises WheelUserError with an actionable, sheet-quoted message.
     """
@@ -249,8 +260,18 @@ def _resolve_attendee_column(headers, season=None, round_number=None):
                     f"Rounds available for season {season}: {rounds}."
                 )
             return exact[0][2]
-        return max(in_season, key=lambda c: (c[0], c[1]))[2]
-    return max(columns, key=lambda c: (c[0], c[1]))[2]
+        candidates = in_season
+        scope = f"S{season}"
+    else:
+        candidates = columns
+        scope = "any S<season>R<round>"
+    marked = [c for c in candidates if _column_has_marks(headers, data_rows, c[2])]
+    if not marked:
+        raise WheelUserError(
+            f"No drivers are marked in any {scope} column of the sheet - "
+            "has /mark_attendance been run?"
+        )
+    return max(marked, key=lambda c: (c[0], c[1]))[2]
 
 
 def _attendee_name_column(headers):
@@ -918,7 +939,7 @@ class WheelCog(commands.Cog):
         except SheetsError as exc:
             raise WheelUserError(str(exc)) from exc
 
-        column = _resolve_attendee_column(headers, season, round_number)
+        column = _resolve_attendee_column(headers, data_rows, season, round_number)
         names = _race_attendees(headers, data_rows, column)
         if not names:
             raise WheelUserError(

@@ -54,6 +54,11 @@ leverage, locality) follows the `codebase-design` skill.
   `random.Random`-like object for deterministic spins); the outcome is the
   explicit `SpinResult` (`result.winner`, `result.response`,
   `result.next_spin`), not hidden state read after `return_gif`.
+- **Race column / attendee mark** — one `S{season}R{round}` column of the
+  points/attendance sheet; `/mark_attendance` writes a 0 mark per finisher.
+  An **attendee spin** (`/spin attendees`, `wheelCog`) reads those marks
+  read-only, defaulting to the most recent race column in the sheet, and
+  spins the marked drivers' names on a fresh wheel.
 - **Scheduled spin** — a preset spin queued in SQLite by **Scheduler**
   (`modules/scheduler/scheduler.py`); persistence is inline in the
   Scheduler class over synchronous `sqlite3` connections, DB path from

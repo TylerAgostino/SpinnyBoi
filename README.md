@@ -11,6 +11,7 @@ https://discord.com/api/oauth2/authorize?client_id=1051558649379692584&permissio
 |---|---|
 | `/spin preset …` | Spin a wheel preset (autocomplete over preset names) |
 | `/spin custom a,b,c` / `/spin order a,b,c` | One-off weighted spin / random ordering from comma-separated options |
+| `/spin attendees [season] [round]` | Spin a wheel of the drivers marked in a race column of the attendance sheet (default: the most recent race) |
 | `/schedule spin …` / `/schedule list` / `/schedule cancel …` | Schedule preset spins |
 | `/register`, `/check_registrations` | Driver registration against the league Google Sheet (car-number assignment, roster checks) |
 | `/mark_attendance` | Attendance from iRacing race results into the attendance Google Sheet |

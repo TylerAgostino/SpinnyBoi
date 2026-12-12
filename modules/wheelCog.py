@@ -20,8 +20,10 @@ from discord.ext import commands, tasks
 from selenium import webdriver
 
 from modules import ChatHandler, WheelSpinner
+from modules.league_config import LeagueConfig
 from modules.preset_source import PresetNotFound, PresetSource
 from modules.scheduler.scheduler import ScheduledEvent, Scheduler
+from modules.sheets_client import SheetsClient, SheetsError
 
 
 async def get_presets(a):
@@ -179,6 +181,145 @@ def wheel_command(needs_driver=True, is_interaction=True):
     return decorator
 
 
+#: Attendance/penalty race columns are named S{season}R{round} (what
+#: /mark_attendance writes attendance 0-marks into).
+_ATT_RACE_COLUMN = re.compile(r"^S(\d+)R(\d+)$", re.IGNORECASE)
+
+#: Preferred driver-name headers in the points sheet, checked case- and
+#: space-insensitively before the looser "contains name/driver" scan.
+_NAME_HEADER_CANDIDATES = (
+    "name",
+    "driver",
+    "drivername",
+    "fullname",
+    "displayname",
+    "iRacing Name".lower(),
+    "desiredname",
+)
+
+
+def _attendance_columns(headers):
+    """Race columns in the sheet headers as (season, round, header),
+    ordered by (season, round)."""
+    columns = []
+    for header in headers:
+        match = _ATT_RACE_COLUMN.match(str(header).strip())
+        if match:
+            # Keep the header verbatim: callers index into the raw grid with it.
+            columns.append((int(match.group(1)), int(match.group(2)), header))
+    columns.sort(key=lambda c: (c[0], c[1]))
+    return columns
+
+
+def _column_has_marks(headers, data_rows, race_column):
+    """True when any row carries a non-blank mark in `race_column`."""
+    idx = headers.index(race_column)
+    return any(
+        len(row) > idx and row[idx] is not None and str(row[idx]).strip()
+        for row in data_rows
+    )
+
+
+def _resolve_attendee_column(headers, data_rows, season=None, round_number=None):
+    """Pick the race column to spin attendees from.
+
+    No options: the most recent race (max season, then round) that has any
+    marks in the sheet. Season only: the most recent marked round of that
+    season. Staff commonly pre-create future round columns — an empty
+    column is not a race that has happened, so the defaults skip past them.
+    Season and round: that exact column, marked or not. A round without a
+    season is rejected — which season's round would otherwise be a guess.
+
+    Raises WheelUserError with an actionable, sheet-quoted message.
+    """
+    columns = _attendance_columns(headers)
+    if not columns:
+        raise WheelUserError(
+            f"The sheet has no S<season>R<round> race columns "
+            f"(headers: {', '.join(str(h) for h in headers)[:600]})."
+        )
+    if round_number is not None and season is None:
+        raise WheelUserError(
+            "Pick a season too - I can't tell which season's "
+            f"round {round_number} you mean."
+        )
+    if season is not None:
+        in_season = [c for c in columns if c[0] == season]
+        if not in_season:
+            seasons = sorted({c[0] for c in columns})
+            raise WheelUserError(
+                f"No S{season}R... columns in the sheet. "
+                f"Seasons available: {', '.join(str(s) for s in seasons)}."
+            )
+        if round_number is not None:
+            exact = [c for c in in_season if c[1] == round_number]
+            if not exact:
+                rounds = ", ".join(str(c[1]) for c in in_season)
+                raise WheelUserError(
+                    f"Column S{season}R{round_number} is not in the sheet. "
+                    f"Rounds available for season {season}: {rounds}."
+                )
+            return exact[0][2]
+        candidates = in_season
+        scope = f"S{season}"
+    else:
+        candidates = columns
+        scope = "any S<season>R<round>"
+    marked = [c for c in candidates if _column_has_marks(headers, data_rows, c[2])]
+    if not marked:
+        raise WheelUserError(
+            f"No drivers are marked in any {scope} column of the sheet - "
+            "has /mark_attendance been run?"
+        )
+    return max(marked, key=lambda c: (c[0], c[1]))[2]
+
+
+def _attendee_name_column(headers):
+    """Index of the driver-name column in the points sheet headers.
+
+    Exact preferred candidates first (case/space-insensitive), then the
+    first header containing 'name' or 'driver'. Raises WheelUserError
+    listing the headers when nothing fits.
+    """
+    folded = [
+        "".join(str(h).strip().lower().split()) for h in headers
+    ]
+    for candidate in _NAME_HEADER_CANDIDATES:
+        key = "".join(candidate.lower().split())
+        if key in folded:
+            return folded.index(key)
+    for idx, key in enumerate(folded):
+        if ("name" in key or "driver" in key) and "id" not in key:
+            return idx
+    raise WheelUserError(
+        "I couldn't find a driver name column in the points sheet. "
+        f"Headers: {', '.join(str(h) for h in headers)[:600]}."
+    )
+
+
+def _race_attendees(headers, data_rows, race_column):
+    """Driver names with a non-empty mark in `race_column`.
+
+    A mark is anything written in the cell — /mark_attendance writes 0 for
+    attendance, so a non-empty cell means the driver ran that race. Rows
+    without a usable name are skipped.
+    """
+    col_idx = headers.index(race_column)
+    name_idx = _attendee_name_column(headers)
+    names = []
+    for row in data_rows:
+        if len(row) <= col_idx or row[col_idx] is None:
+            continue
+        if not str(row[col_idx]).strip():
+            continue
+        name = ""
+        if len(row) > name_idx and row[name_idx] is not None:
+            name = str(row[name_idx]).strip()
+        if name:
+            names.append(name)
+    return names
+
+
 def _short_label(value, limit=100):
     """Render a user-supplied string as a reply-safe label: truncated to
     `limit` chars and with mentions escaped so echoing it back can't
@@ -240,6 +381,8 @@ class WheelCog(commands.Cog):
         bot,
         scheduler: Optional[Scheduler] = None,
         presets: Optional[PresetSource] = None,
+        config: Optional[LeagueConfig] = None,
+        sheets: Optional[SheetsClient] = None,
     ):
         # Days of week for schedule command
         self.days_of_week = {
@@ -254,6 +397,9 @@ class WheelCog(commands.Cog):
 
         self.presets = presets or PresetSource.default()
         self.presets.load()
+        # Points/attendance sheet access for /spin attendees
+        self.config = config or LeagueConfig.from_env()
+        self.sheets = sheets or SheetsClient.from_env()
         options = webdriver.FirefoxOptions()
         options.add_argument("--headless")
         options.add_argument("--height=1100")
@@ -726,6 +872,92 @@ class WheelCog(commands.Cog):
             return self.get_message(), file, "wheel.gif"
         else:
             return "Please provide comma-separated options to mix.", None, None
+
+    @spin.command(name="attendees")
+    @discord.option(
+        "season",
+        int,
+        required=False,
+        default=None,
+        description="Season number (default: the most recent season in the sheet)",
+    )
+    @discord.option(
+        "round",
+        int,
+        required=False,
+        default=None,
+        description="Race round within that season (default: the most recent round)",
+    )
+    @discord.option(
+        "role",
+        discord.Role,
+        required=False,
+        description="Role to tag in the spin results",
+    )
+    async def wrap_attendees(
+        self,
+        ctx,
+        season: Optional[int] = None,
+        round: Optional[int] = None,
+        role: Optional[discord.Role] = None,
+    ):
+        """Spin a wheel of every driver marked as having run a race.
+        Defaults to the most recent race in the attendance sheet."""
+        await self.spin_attendees(
+            ctx=ctx, season=season, round_number=round, role=role
+        )
+
+    @wheel_command()
+    async def spin_attendees(self, *args, **kwargs):
+        """Context based wrapper to call generic_spin_attendees"""
+        return await self.generic_spin_attendees(*args, **kwargs)
+
+    async def generic_spin_attendees(
+        self,
+        ctx,
+        season: Optional[int] = None,
+        round_number: Optional[int] = None,
+        role: Optional[discord.Role] = None,
+        driver=None,
+        bot_response=None,
+    ):
+        """Build a wheel from the drivers marked in a race column of the
+        points/attendance sheet — the same sheet/columns /mark_attendance
+        writes (S{season}R{round}, 0 = ran). Read-only: nothing is written
+        back. A driver counts as attending when their cell in the race
+        column is non-empty."""
+        sheet_id = os.getenv("ATTENDANCE_SHEET_ID")
+        if not sheet_id:
+            raise WheelUserError(
+                "ATTENDANCE_SHEET_ID is not configured, so I can't read "
+                "the attendance sheet."
+            )
+        try:
+            headers, data_rows = await asyncio.to_thread(
+                self.sheets.read_grid, sheet_id, self.config.points_sheet_name
+            )
+        except SheetsError as exc:
+            raise WheelUserError(str(exc)) from exc
+
+        column = _resolve_attendee_column(headers, data_rows, season, round_number)
+        names = _race_attendees(headers, data_rows, column)
+        if not names:
+            raise WheelUserError(
+                f"No drivers are marked as having run `{column}` - "
+                "has /mark_attendance been run for that race?"
+            )
+
+        opts_list = [_WheelOption(name, 1) for name in names]
+        wheel = WheelSpinner.WheelSpinner(opts_list)
+        # return_gif does 90 blocking Selenium screenshots — run it off the event loop
+        file = await asyncio.to_thread(wheel.return_gif, driver)
+        return (
+            f"Spinning the {len(names)} drivers marked in {column}! "
+            + self.get_message(),
+            file,
+            "wheel.gif",
+            role,
+        )
 
     @schedule.command(name="spin")
     @discord.option(

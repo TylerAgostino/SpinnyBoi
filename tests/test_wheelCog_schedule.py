@@ -328,6 +328,131 @@ class ScheduleSpinTests(_Fixture):
         self.assertEqual(len(self.scheduler.pending()), 1)  # retried on the next tick
 
 
+class AttendeesScheduleTests(_Fixture):
+    ATTENDEES = "spin_attendees"
+
+    def schedule_attendees(self, cog: WheelCog, ctx: _Ctx, now=FROZEN_NOW, **kwargs):
+        async def run():
+            return await WheelCog.schedule_attendees.callback(cog, ctx, **kwargs)
+
+        with _frozen_clock(now):
+            return asyncio.run(run())
+
+    def attendee_events(self):
+        return [
+            e for e in self.scheduler.all_active() if e.function_name == self.ATTENDEES
+        ]
+
+    def test_persists_the_spin_and_confirms_the_default_race_label(self):
+        cog = self.make_cog()
+        ctx = _Ctx()
+        message, files, filename = self.schedule_attendees(
+            cog, ctx, day_of_week="friday", hour=20, minute=30
+        )
+        event = self.attendee_events()[0]
+        self.assertEqual(
+            event.timestamp, datetime.datetime(2026, 10, 16, 20, 30).timestamp()
+        )
+        self.assertEqual(
+            json.loads(event.data),
+            {"season": None, "round": None, "role_id": None},
+        )
+        self.assertIn(
+            "Ty scheduled spin of 'attendees (most recent marked race)'",
+            _last_text(ctx),
+        )
+        self.assertIn("Friday, October 16 at 08:30 PM", message)
+        self.assertIsNone(files)
+        self.assertIsNone(filename)
+
+    def test_season_round_and_role_are_recorded(self):
+        cog = self.make_cog()
+        role = MagicMock()
+        role.id = 55
+        self.schedule_attendees(
+            cog,
+            _Ctx(),
+            day_of_week="saturday",
+            hour=18,
+            minute=0,
+            season=16,
+            round=9,
+            role=role,
+        )
+        self.assertEqual(
+            json.loads(self.attendee_events()[0].data),
+            {"season": 16, "round": 9, "role_id": 55},
+        )
+
+    def test_round_without_season_is_rejected_and_nothing_saved(self):
+        cog = self.make_cog()
+        ctx = _Ctx()
+        message, _, _ = self.schedule_attendees(
+            cog, ctx, day_of_week="friday", hour=20, minute=0, round=3
+        )
+        self.assertEqual(_last_text(ctx), "Provide a season when you provide a round.")
+        self.assertEqual(message, "Validation failed for scheduled spin.")
+        self.assertEqual(self.scheduler.all_active(), [])
+
+    def test_fires_through_the_registered_handler_with_the_saved_race(self):
+        cog = self.make_cog()
+        cog.spin_attendees_new_message = AsyncMock()
+        role = MagicMock()
+        self.channel.guild.get_role = MagicMock(return_value=role)
+        self.scheduler.schedule(
+            time.time() - 10,
+            self.ATTENDEES,
+            INTERACTION_ID,
+            CHANNEL_ID,
+            data=json.dumps({"season": 16, "round": 9, "role_id": 55}),
+        )
+        executed = asyncio.run(self.scheduler.run_due())
+        self.assertEqual(executed, 1)
+        cog.spin_attendees_new_message.assert_awaited_once_with(
+            ctx=self.channel, season=16, round_number=9, role=role
+        )
+
+    def test_list_shows_attendee_spins(self):
+        cog = self.make_cog()
+        race_id = self.scheduler.schedule(
+            datetime.datetime(2026, 10, 16, 20, 30).timestamp(),
+            self.ATTENDEES,
+            1,
+            CHANNEL_ID,
+            data=json.dumps({"season": 16, "round": 9, "role_id": None}),
+        )
+        default_id = self.scheduler.schedule(
+            datetime.datetime(2026, 10, 18, 7, 0).timestamp(),
+            self.ATTENDEES,
+            2,
+            CHANNEL_ID,
+            data=json.dumps({"season": None, "round": None, "role_id": None}),
+        )
+        ctx = _Ctx()
+        self.list_spins(cog, ctx)
+        body = _last_text(ctx)
+        self.assertIn(f"**ID:** {race_id}", body)
+        self.assertIn("**Attendees:** S16R9", body)
+        self.assertIn(f"**ID:** {default_id}", body)
+        self.assertIn("**Attendees:** most recent marked race", body)
+
+    def test_cancel_reports_the_attendee_label(self):
+        cog = self.make_cog()
+        event_id = self.scheduler.schedule(
+            datetime.datetime(2026, 10, 16, 20, 30).timestamp(),
+            self.ATTENDEES,
+            INTERACTION_ID,
+            CHANNEL_ID,
+            data=json.dumps({"season": 16, "round": None, "role_id": None}),
+        )
+        ctx = _Ctx()
+        self.cancel_spin(cog, ctx, event_id)
+        self.assertIn(
+            "scheduled spin of 'attendees (S16 most recent round)'", _last_text(ctx)
+        )
+        self.assertEqual(self.scheduler.all_active(), [])
+
+
 class ListScheduledSpinsTests(_Fixture):
     def test_empty_schedule_says_so(self):
         cog = self.make_cog()

@@ -20,8 +20,10 @@ from discord.ext import commands, tasks
 from selenium import webdriver
 
 from modules import ChatHandler, WheelSpinner
+from modules.league_config import LeagueConfig
 from modules.preset_source import PresetNotFound, PresetSource
 from modules.scheduler.scheduler import ScheduledEvent, Scheduler
+from modules.sheets_client import SheetsClient, SheetsError
 
 
 async def get_presets(a):
@@ -33,6 +35,31 @@ async def get_preset_tabs(ctx):
     if not preset_name:
         return []
     return await asyncio.to_thread(PresetSource.default().tabs, preset_name)
+
+
+#: Scheduler function_names for the spin kinds wheelCog registers handlers
+#: for; schedule-list and cancel filter on this set.
+_SPIN_FUNCTIONS = ("spin_preset", "spin_custom", "spin_attendees")
+
+
+def _attendee_race_label(data):
+    """Human label for an attendee spin's payload: which race it targets."""
+    season = data.get("season")
+    round_number = data.get("round")
+    if season is not None and round_number is not None:
+        return f"S{season}R{round_number}"
+    if season is not None:
+        return f"S{season} most recent round"
+    return "most recent marked race"
+
+
+def _scheduled_spin_label(function_name, data):
+    """The quote-label for a scheduled spin, in confirmations and cancels."""
+    if function_name == "spin_attendees":
+        return f"attendees ({_attendee_race_label(data)})"
+    if function_name == "spin_custom" or data.get("custom_options"):
+        return f"custom ({_short_label(data.get('custom_options'))})"
+    return _short_label(data.get("preset_name") or "Unknown preset")
 
 
 class WheelUserError(RuntimeError):
@@ -179,6 +206,145 @@ def wheel_command(needs_driver=True, is_interaction=True):
     return decorator
 
 
+#: Attendance/penalty race columns are named S{season}R{round} (what
+#: /mark_attendance writes attendance 0-marks into).
+_ATT_RACE_COLUMN = re.compile(r"^S(\d+)R(\d+)$", re.IGNORECASE)
+
+#: Preferred driver-name headers in the points sheet, checked case- and
+#: space-insensitively before the looser "contains name/driver" scan.
+_NAME_HEADER_CANDIDATES = (
+    "name",
+    "driver",
+    "drivername",
+    "fullname",
+    "displayname",
+    "iRacing Name".lower(),
+    "desiredname",
+)
+
+
+def _attendance_columns(headers):
+    """Race columns in the sheet headers as (season, round, header),
+    ordered by (season, round)."""
+    columns = []
+    for header in headers:
+        match = _ATT_RACE_COLUMN.match(str(header).strip())
+        if match:
+            # Keep the header verbatim: callers index into the raw grid with it.
+            columns.append((int(match.group(1)), int(match.group(2)), header))
+    columns.sort(key=lambda c: (c[0], c[1]))
+    return columns
+
+
+def _column_has_marks(headers, data_rows, race_column):
+    """True when any row carries a non-blank mark in `race_column`."""
+    idx = headers.index(race_column)
+    return any(
+        len(row) > idx and row[idx] is not None and str(row[idx]).strip()
+        for row in data_rows
+    )
+
+
+def _resolve_attendee_column(headers, data_rows, season=None, round_number=None):
+    """Pick the race column to spin attendees from.
+
+    No options: the most recent race (max season, then round) that has any
+    marks in the sheet. Season only: the most recent marked round of that
+    season. Staff commonly pre-create future round columns — an empty
+    column is not a race that has happened, so the defaults skip past them.
+    Season and round: that exact column, marked or not. A round without a
+    season is rejected — which season's round would otherwise be a guess.
+
+    Raises WheelUserError with an actionable, sheet-quoted message.
+    """
+    columns = _attendance_columns(headers)
+    if not columns:
+        raise WheelUserError(
+            f"The sheet has no S<season>R<round> race columns "
+            f"(headers: {', '.join(str(h) for h in headers)[:600]})."
+        )
+    if round_number is not None and season is None:
+        raise WheelUserError(
+            "Pick a season too - I can't tell which season's "
+            f"round {round_number} you mean."
+        )
+    if season is not None:
+        in_season = [c for c in columns if c[0] == season]
+        if not in_season:
+            seasons = sorted({c[0] for c in columns})
+            raise WheelUserError(
+                f"No S{season}R... columns in the sheet. "
+                f"Seasons available: {', '.join(str(s) for s in seasons)}."
+            )
+        if round_number is not None:
+            exact = [c for c in in_season if c[1] == round_number]
+            if not exact:
+                rounds = ", ".join(str(c[1]) for c in in_season)
+                raise WheelUserError(
+                    f"Column S{season}R{round_number} is not in the sheet. "
+                    f"Rounds available for season {season}: {rounds}."
+                )
+            return exact[0][2]
+        candidates = in_season
+        scope = f"S{season}"
+    else:
+        candidates = columns
+        scope = "any S<season>R<round>"
+    marked = [c for c in candidates if _column_has_marks(headers, data_rows, c[2])]
+    if not marked:
+        raise WheelUserError(
+            f"No drivers are marked in any {scope} column of the sheet - "
+            "has /mark_attendance been run?"
+        )
+    return max(marked, key=lambda c: (c[0], c[1]))[2]
+
+
+def _attendee_name_column(headers):
+    """Index of the driver-name column in the points sheet headers.
+
+    Exact preferred candidates first (case/space-insensitive), then the
+    first header containing 'name' or 'driver'. Raises WheelUserError
+    listing the headers when nothing fits.
+    """
+    folded = [
+        "".join(str(h).strip().lower().split()) for h in headers
+    ]
+    for candidate in _NAME_HEADER_CANDIDATES:
+        key = "".join(candidate.lower().split())
+        if key in folded:
+            return folded.index(key)
+    for idx, key in enumerate(folded):
+        if ("name" in key or "driver" in key) and "id" not in key:
+            return idx
+    raise WheelUserError(
+        "I couldn't find a driver name column in the points sheet. "
+        f"Headers: {', '.join(str(h) for h in headers)[:600]}."
+    )
+
+
+def _race_attendees(headers, data_rows, race_column):
+    """Driver names with a non-empty mark in `race_column`.
+
+    A mark is anything written in the cell — /mark_attendance writes 0 for
+    attendance, so a non-empty cell means the driver ran that race. Rows
+    without a usable name are skipped.
+    """
+    col_idx = headers.index(race_column)
+    name_idx = _attendee_name_column(headers)
+    names = []
+    for row in data_rows:
+        if len(row) <= col_idx or row[col_idx] is None:
+            continue
+        if not str(row[col_idx]).strip():
+            continue
+        name = ""
+        if len(row) > name_idx and row[name_idx] is not None:
+            name = str(row[name_idx]).strip()
+        if name:
+            names.append(name)
+    return names
+
+
 def _short_label(value, limit=100):
     """Render a user-supplied string as a reply-safe label: truncated to
     `limit` chars and with mentions escaped so echoing it back can't
@@ -240,6 +406,8 @@ class WheelCog(commands.Cog):
         bot,
         scheduler: Optional[Scheduler] = None,
         presets: Optional[PresetSource] = None,
+        config: Optional[LeagueConfig] = None,
+        sheets: Optional[SheetsClient] = None,
     ):
         # Days of week for schedule command
         self.days_of_week = {
@@ -254,6 +422,9 @@ class WheelCog(commands.Cog):
 
         self.presets = presets or PresetSource.default()
         self.presets.load()
+        # Points/attendance sheet access for /spin attendees
+        self.config = config or LeagueConfig.from_env()
+        self.sheets = sheets or SheetsClient.from_env()
         options = webdriver.FirefoxOptions()
         options.add_argument("--headless")
         options.add_argument("--height=1100")
@@ -266,6 +437,9 @@ class WheelCog(commands.Cog):
         self.scheduler.register_handler("spin_preset", self._run_scheduled_spin)
         self.scheduler.register_handler(
             "spin_custom", self._run_scheduled_custom_spin
+        )
+        self.scheduler.register_handler(
+            "spin_attendees", self._run_scheduled_attendees_spin
         )
         self.check_scheduled_events.start()
         self.refresh_presets.start()
@@ -283,6 +457,17 @@ class WheelCog(commands.Cog):
         """Execute every due scheduled event via the scheduler."""
         await self.scheduler.run_due()
 
+    def _scheduled_role(self, channel, data):
+        """The role to tag when a scheduled spin fires, or None."""
+        role_id = data.get("role_id")
+        if not role_id:
+            return None
+        try:
+            return channel.guild.get_role(role_id)
+        except Exception as e:
+            logging.error(f"Error fetching role {role_id}: {str(e)}")
+            return None
+
     async def _run_scheduled_spin(self, event: ScheduledEvent) -> None:
         """Handler for spin_preset events, dispatched by the scheduler."""
         channel = await self.bot.fetch_channel(int(event.channel_id))
@@ -293,18 +478,10 @@ class WheelCog(commands.Cog):
             return
 
         data = json.loads(event.data) if event.data else {}
-        preset_name = data.get("preset_name")
-        role_id = data.get("role_id")
-        role = None
-        if role_id:
-            try:
-                guild = channel.guild
-                role = guild.get_role(role_id)
-            except Exception as e:
-                logging.error(f"Error fetching role {role_id}: {str(e)}")
-
         await self.spin_preset_new_message(
-            ctx=channel, preset_name=preset_name, role=role
+            ctx=channel,
+            preset_name=data.get("preset_name"),
+            role=self._scheduled_role(channel, data),
         )
 
     async def _run_scheduled_custom_spin(self, event: ScheduledEvent) -> None:
@@ -317,18 +494,28 @@ class WheelCog(commands.Cog):
             return
 
         data = json.loads(event.data) if event.data else {}
-        custom_options = data.get("custom_options")
-        role_id = data.get("role_id")
-        role = None
-        if role_id:
-            try:
-                guild = channel.guild
-                role = guild.get_role(role_id)
-            except Exception as e:
-                logging.error(f"Error fetching role {role_id}: {str(e)}")
-
         await self.spin_custom_new_message(
-            ctx=channel, custom_options=custom_options, role=role
+            ctx=channel,
+            custom_options=data.get("custom_options"),
+            role=self._scheduled_role(channel, data),
+        )
+
+    async def _run_scheduled_attendees_spin(self, event: ScheduledEvent) -> None:
+        """Handler for spin_attendees events: resolves the race column from
+        the sheet when the spin fires, not when it was scheduled."""
+        channel = await self.bot.fetch_channel(int(event.channel_id))
+        if not channel:
+            logging.error(
+                f"Channel {event.channel_id} not found for event {event.id}"
+            )
+            return
+
+        data = json.loads(event.data) if event.data else {}
+        await self.spin_attendees_new_message(
+            ctx=channel,
+            season=data.get("season"),
+            round_number=data.get("round"),
+            role=self._scheduled_role(channel, data),
         )
 
     @staticmethod
@@ -727,6 +914,229 @@ class WheelCog(commands.Cog):
         else:
             return "Please provide comma-separated options to mix.", None, None
 
+    @spin.command(name="attendees")
+    @discord.option(
+        "season",
+        int,
+        required=False,
+        default=None,
+        description="Season number (default: the most recent season in the sheet)",
+    )
+    @discord.option(
+        "round",
+        int,
+        required=False,
+        default=None,
+        description="Race round within that season (default: the most recent round)",
+    )
+    @discord.option(
+        "role",
+        discord.Role,
+        required=False,
+        description="Role to tag in the spin results",
+    )
+    async def wrap_attendees(
+        self,
+        ctx,
+        season: Optional[int] = None,
+        round: Optional[int] = None,
+        role: Optional[discord.Role] = None,
+    ):
+        """Spin a wheel of every driver marked as having run a race.
+        Defaults to the most recent race in the attendance sheet."""
+        await self.spin_attendees(
+            ctx=ctx, season=season, round_number=round, role=role
+        )
+
+    @wheel_command()
+    async def spin_attendees(self, *args, **kwargs):
+        """Context based wrapper to call generic_spin_attendees"""
+        return await self.generic_spin_attendees(*args, **kwargs)
+
+    @wheel_command(is_interaction=False)
+    async def spin_attendees_new_message(self, *args, **kwargs):
+        """Non-interaction entry point used by the scheduler."""
+        return await self.generic_spin_attendees(*args, **kwargs)
+
+    async def generic_spin_attendees(
+        self,
+        ctx,
+        season: Optional[int] = None,
+        round_number: Optional[int] = None,
+        role: Optional[discord.Role] = None,
+        driver=None,
+        bot_response=None,
+    ):
+        """Build a wheel from the drivers marked in a race column of the
+        points/attendance sheet — the same sheet/columns /mark_attendance
+        writes (S{season}R{round}, 0 = ran). Read-only: nothing is written
+        back. A driver counts as attending when their cell in the race
+        column is non-empty."""
+        sheet_id = os.getenv("ATTENDANCE_SHEET_ID")
+        if not sheet_id:
+            raise WheelUserError(
+                "ATTENDANCE_SHEET_ID is not configured, so I can't read "
+                "the attendance sheet."
+            )
+        try:
+            headers, data_rows = await asyncio.to_thread(
+                self.sheets.read_grid, sheet_id, self.config.points_sheet_name
+            )
+        except SheetsError as exc:
+            raise WheelUserError(str(exc)) from exc
+
+        column = _resolve_attendee_column(headers, data_rows, season, round_number)
+        names = _race_attendees(headers, data_rows, column)
+        if not names:
+            raise WheelUserError(
+                f"No drivers are marked as having run `{column}` - "
+                "has /mark_attendance been run for that race?"
+            )
+
+        opts_list = [_WheelOption(name, 1) for name in names]
+        wheel = WheelSpinner.WheelSpinner(opts_list)
+        # return_gif does 90 blocking Selenium screenshots — run it off the event loop
+        file = await asyncio.to_thread(wheel.return_gif, driver)
+        return (
+            f"Spinning the {len(names)} drivers marked in {column}! "
+            + self.get_message(),
+            file,
+            "wheel.gif",
+            role,
+        )
+
+    def _scheduled_time(self, day_of_week: str, hour: int, minute: int):
+        """Next occurrence of day_of_week at hour:minute from now; if that
+        instant has already passed today, roll forward to next week."""
+        now = datetime.datetime.now()
+        current_weekday = now.weekday()
+        target_weekday = self.days_of_week[day_of_week.lower()]
+        days_until = (target_weekday - current_weekday) % 7
+
+        # If it's the same day and the time has already passed, schedule for next week
+        if days_until == 0 and (
+            now.hour > hour or (now.hour == hour and now.minute >= minute)
+        ):
+            days_until = 7
+
+        target_date = now + datetime.timedelta(days=days_until)
+        return datetime.datetime(
+            year=target_date.year,
+            month=target_date.month,
+            day=target_date.day,
+            hour=hour,
+            minute=minute,
+        )
+
+    async def _schedule_spin_event(self, ctx, function_name, data, scheduled_time):
+        """Shared tail of the schedule commands: postability check, persist,
+        and confirmation. Returns the command result tuple."""
+        timestamp = scheduled_time.timestamp()
+        try:
+            await self.bot.fetch_channel(ctx.channel.id)
+        except Exception:
+            await ctx.respond("I don't have permission to post in this channel.")
+            return "I don't have permission to post in this channel.", None, None
+
+        self.scheduler.schedule(
+            timestamp=timestamp,
+            function_name=function_name,
+            message_id=ctx.interaction.id,
+            channel_id=ctx.channel.id,
+            data=data,
+        )
+
+        label = _scheduled_spin_label(function_name, json.loads(data))
+        try:
+            nick = ctx.author.nick if ctx.author.nick else ctx.author.name
+        except Exception:
+            nick = ctx.author.name
+
+        await ctx.respond(
+            f"{nick} scheduled spin of '{label}' for <t:{int(timestamp)}:R>. "
+            "I'll post the results here when it's time!"
+        )
+        formatted_time = scheduled_time.strftime("%A, %B %d at %I:%M %p")
+        return f"Scheduled spin of '{label}' for {formatted_time}", None, None
+
+    @schedule.command(name="attendees")
+    @discord.option(
+        "day_of_week",
+        description="The day of the week to schedule the spin",
+        choices=[
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+        ],
+        required=True,
+    )
+    @discord.option(
+        "hour",
+        description="The hour to schedule the spin (0-23)",
+        min_value=0,
+        max_value=23,
+        required=True,
+    )
+    @discord.option(
+        "minute",
+        description="The minute to schedule the spin (0-59)",
+        min_value=0,
+        max_value=59,
+        required=True,
+    )
+    @discord.option(
+        "season",
+        int,
+        required=False,
+        default=None,
+        description="Season number (default: most recent season with a marked race)",
+    )
+    @discord.option(
+        "round",
+        int,
+        required=False,
+        default=None,
+        description="Race round within that season (default: most recent marked round)",
+    )
+    @discord.option(
+        "role",
+        discord.Role,
+        required=False,
+        description="Role to tag when the spin is executed",
+    )
+    async def schedule_attendees(
+        self,
+        ctx,
+        day_of_week: str,
+        hour: int,
+        minute: int,
+        season: Optional[int] = None,
+        round: Optional[int] = None,
+        role: Optional[discord.Role] = None,
+    ):
+        """Schedule a spin of a race's marked drivers. With no season/round,
+        the spin resolves the most recent marked race when it fires."""
+        await ctx.defer()
+
+        if round is not None and season is None:
+            await ctx.respond("Provide a season when you provide a round.")
+            return "Validation failed for scheduled spin.", None, None
+
+        data = json.dumps(
+            {
+                "season": season,
+                "round": round,
+                "role_id": role.id if role else None,
+            }
+        )
+        return await self._schedule_spin_event(
+            ctx, "spin_attendees", data, self._scheduled_time(day_of_week, hour, minute)
+        )
+
     @schedule.command(name="spin")
     @discord.option(
         "day_of_week",
@@ -802,33 +1212,6 @@ class WheelCog(commands.Cog):
             )
             return "Validation failed for scheduled spin.", None, None
 
-        # Get the current date
-        now = datetime.datetime.now()
-
-        # Calculate days until next occurrence of the specified day
-        current_weekday = now.weekday()
-        target_weekday = self.days_of_week[day_of_week.lower()]
-        days_until = (target_weekday - current_weekday) % 7
-
-        # If it's the same day and the time has already passed, schedule for next week
-        if days_until == 0 and (
-            now.hour > hour or (now.hour == hour and now.minute >= minute)
-        ):
-            days_until = 7
-
-        # Create the scheduled datetime
-        target_date = now + datetime.timedelta(days=days_until)
-        scheduled_time = datetime.datetime(
-            year=target_date.year,
-            month=target_date.month,
-            day=target_date.day,
-            hour=hour,
-            minute=minute,
-        )
-
-        # Convert to timestamp
-        timestamp = scheduled_time.timestamp()
-
         # Store data needed for the spin
         data = json.dumps(
             {
@@ -837,39 +1220,12 @@ class WheelCog(commands.Cog):
                 "role_id": role.id if role else None,
             }
         )
-
-        try:
-            await self.bot.fetch_channel(ctx.channel.id)
-        except Exception:
-            await ctx.respond("I don't have permission to post in this channel.")
-            return "I don't have permission to post in this channel.", None, None
-
-        # Schedule the event
-        self.scheduler.schedule(
-            timestamp=timestamp,
-            function_name="spin_preset" if preset_name else "spin_custom",
-            message_id=ctx.interaction.id,
-            channel_id=ctx.channel.id,
-            data=data,
+        return await self._schedule_spin_event(
+            ctx,
+            "spin_preset" if preset_name else "spin_custom",
+            data,
+            self._scheduled_time(day_of_week, hour, minute),
         )
-
-        # Format the response
-        formatted_time = scheduled_time.strftime("%A, %B %d at %I:%M %p")
-        # Use ctx.author.nick directly in the respond message below
-        try:
-            nick = ctx.author.nick if ctx.author.nick else ctx.author.name
-        except Exception:
-            nick = ctx.author.name
-
-        label = (
-            _short_label(preset_name)
-            if preset_name
-            else f"custom ({_short_label(custom_options)})"
-        )
-        await ctx.respond(
-            f"{nick} scheduled spin of '{label}' for <t:{int(timestamp)}:R>. I'll post the results here when it's time!"
-        )
-        return f"Scheduled spin of '{label}' for {formatted_time}", None, None
 
     @schedule.command(name="list")
     async def list_scheduled_spins(self, ctx):
@@ -881,9 +1237,8 @@ class WheelCog(commands.Cog):
 
         # Filter for spin events
         spin_events = [
-            event
-            for event in scheduled_events
-            if event.function_name in ("spin_preset", "spin_custom")
+            event for event in scheduled_events
+            if event.function_name in _SPIN_FUNCTIONS
         ]
 
         if not spin_events:
@@ -896,8 +1251,6 @@ class WheelCog(commands.Cog):
         for event in spin_events:
             # Use the timestamp directly for Discord timestamp formatting
             data = json.loads(event.data) if event.data else {}
-            preset_name = data.get("preset_name", "Unknown preset")
-            custom_options = data.get("custom_options")
             role_id = data.get("role_id")
 
             role_text = ""
@@ -910,10 +1263,12 @@ class WheelCog(commands.Cog):
                 except Exception:
                     pass
 
-            if custom_options:
-                what = f"**Custom Options:** {_short_label(custom_options)}\n"
+            if event.function_name == "spin_attendees":
+                what = f"**Attendees:** {_attendee_race_label(data)}\n"
+            elif event.function_name == "spin_custom" or data.get("custom_options"):
+                what = f"**Custom Options:** {_short_label(data.get('custom_options'))}\n"
             else:
-                what = f"**Preset:** {_short_label(preset_name)}\n"
+                what = f"**Preset:** {_short_label(data.get('preset_name') or 'Unknown preset')}\n"
             response += (
                 f"**ID:** {event.id}\n"
                 f"{what}"
@@ -941,8 +1296,7 @@ class WheelCog(commands.Cog):
             (
                 e
                 for e in all_events
-                if e.id == event_id
-                and e.function_name in ("spin_preset", "spin_custom")
+                if e.id == event_id and e.function_name in _SPIN_FUNCTIONS
             ),
             None,
         )
@@ -955,11 +1309,7 @@ class WheelCog(commands.Cog):
         if self.scheduler.cancel(event_id):
             # Get the event details for the response
             data = json.loads(event.data) if event.data else {}
-            label = (
-                _short_label(data.get("preset_name"))
-                if data.get("preset_name")
-                else f"custom ({_short_label(data.get('custom_options'))})"
-            )
+            label = _scheduled_spin_label(event.function_name, data)
 
             await ctx.respond(
                 f"Successfully canceled the scheduled spin of '{label}' that was set for <t:{int(event.timestamp)}:F>."

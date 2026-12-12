@@ -13,7 +13,7 @@ Run: .venv\\Scripts\\python -m unittest tests.test_wheelCog_dispatch
 import json
 import threading
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock
 
@@ -53,11 +53,14 @@ class GuildlessChannel:
 
 def dispatch_cog(channel):
     """The slice of WheelCog the dispatch handlers touch."""
-    return SimpleNamespace(
+    cog = SimpleNamespace(
         bot=SimpleNamespace(fetch_channel=AsyncMock(return_value=channel)),
         spin_preset_new_message=AsyncMock(),
         spin_custom_new_message=AsyncMock(),
+        spin_attendees_new_message=AsyncMock(),
     )
+    cog._scheduled_role = MethodType(WheelCog._scheduled_role, cog)
+    return cog
 
 
 class ScheduledPresetSpinDispatchTests(unittest.IsolatedAsyncioTestCase):
@@ -128,6 +131,63 @@ class ScheduledPresetSpinDispatchTests(unittest.IsolatedAsyncioTestCase):
         cog.spin_preset_new_message.assert_awaited_once_with(
             ctx=mock.ANY, preset_name="Rotational", role=None
         )
+
+
+class ScheduledAttendeesSpinDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_channel_season_round_and_role_reach_the_entry_point(self):
+        role = object()
+        channel = FakeChannel(role=role)
+        cog = dispatch_cog(channel)
+
+        await WheelCog._run_scheduled_attendees_spin(
+            cog,
+            scheduled_event(
+                "spin_attendees", {"season": 16, "round": 9, "role_id": 55}
+            ),
+        )
+
+        cog.bot.fetch_channel.assert_awaited_once_with(CHANNEL_ID)
+        channel.guild.get_role.assert_called_once_with(55)
+        cog.spin_attendees_new_message.assert_awaited_once_with(
+            ctx=channel, season=16, round_number=9, role=role
+        )
+        cog.spin_preset_new_message.assert_not_awaited()
+
+    async def test_event_without_data_resolves_to_most_recent_race(self):
+        cog = dispatch_cog(FakeChannel())
+
+        await WheelCog._run_scheduled_attendees_spin(
+            cog, scheduled_event("spin_attendees")
+        )
+
+        cog.spin_attendees_new_message.assert_awaited_once_with(
+            ctx=mock.ANY, season=None, round_number=None, role=None
+        )
+
+    async def test_guild_lookup_failure_still_spins_with_role_none(self):
+        channel = GuildlessChannel()
+        cog = dispatch_cog(channel)
+
+        with self.assertLogs(level="ERROR"):
+            await WheelCog._run_scheduled_attendees_spin(
+                cog,
+                scheduled_event("spin_attendees", {"season": 16, "role_id": 55}),
+            )
+
+        cog.spin_attendees_new_message.assert_awaited_once_with(
+            ctx=channel, season=16, round_number=None, role=None
+        )
+
+    async def test_missing_channel_logs_and_aborts_before_spinning(self):
+        cog = dispatch_cog(None)
+
+        with self.assertLogs(level="ERROR") as logs:
+            await WheelCog._run_scheduled_attendees_spin(
+                cog, scheduled_event("spin_attendees", event_id=12)
+            )
+
+        self.assertIn("not found for event 12", "\n".join(logs.output))
+        cog.spin_attendees_new_message.assert_not_awaited()
 
 
 class ScheduledCustomSpinDispatchTests(unittest.IsolatedAsyncioTestCase):

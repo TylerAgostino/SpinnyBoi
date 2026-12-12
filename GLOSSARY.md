@@ -60,12 +60,15 @@ leverage, locality) follows the `codebase-design` skill.
   read-only, defaulting to the most recent *marked* race column (pre-created
   empty future columns are skipped), and
   spins the marked drivers' names on a fresh wheel.
-- **Scheduled spin** — a preset spin queued in SQLite by **Scheduler**
+- **Scheduled spin** — a preset/custom/attendee spin queued in SQLite by **Scheduler**
   (`modules/scheduler/scheduler.py`); persistence is inline in the
   Scheduler class over synchronous `sqlite3` connections, DB path from
   `DATABASE_URL` (default `sqlite:///data/spinny.db`). Handlers register
   by name (`scheduler.register_handler`); `ScheduledEvent.function_name`
-  routes dispatch — currently `spin_preset` (registered by `wheelCog`).
+  routes dispatch — `spin_preset`, `spin_custom`, and `spin_attendees`
+  (all registered by `wheelCog`). A scheduled attendee spin resolves its
+  race column from the sheet when it fires, so a season/round-less schedule
+  always targets the latest marked race at execution time.
 
 ## Chat (strands)
 

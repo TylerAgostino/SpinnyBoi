@@ -37,6 +37,31 @@ async def get_preset_tabs(ctx):
     return await asyncio.to_thread(PresetSource.default().tabs, preset_name)
 
 
+#: Scheduler function_names for the spin kinds wheelCog registers handlers
+#: for; schedule-list and cancel filter on this set.
+_SPIN_FUNCTIONS = ("spin_preset", "spin_custom", "spin_attendees")
+
+
+def _attendee_race_label(data):
+    """Human label for an attendee spin's payload: which race it targets."""
+    season = data.get("season")
+    round_number = data.get("round")
+    if season is not None and round_number is not None:
+        return f"S{season}R{round_number}"
+    if season is not None:
+        return f"S{season} most recent round"
+    return "most recent marked race"
+
+
+def _scheduled_spin_label(function_name, data):
+    """The quote-label for a scheduled spin, in confirmations and cancels."""
+    if function_name == "spin_attendees":
+        return f"attendees ({_attendee_race_label(data)})"
+    if function_name == "spin_custom" or data.get("custom_options"):
+        return f"custom ({_short_label(data.get('custom_options'))})"
+    return _short_label(data.get("preset_name") or "Unknown preset")
+
+
 class WheelUserError(RuntimeError):
     """A failure whose message is safe and useful to put in the bot
     reply: sheet/tab/filter misconfiguration the caller can act on."""
@@ -413,6 +438,9 @@ class WheelCog(commands.Cog):
         self.scheduler.register_handler(
             "spin_custom", self._run_scheduled_custom_spin
         )
+        self.scheduler.register_handler(
+            "spin_attendees", self._run_scheduled_attendees_spin
+        )
         self.check_scheduled_events.start()
         self.refresh_presets.start()
 
@@ -429,6 +457,17 @@ class WheelCog(commands.Cog):
         """Execute every due scheduled event via the scheduler."""
         await self.scheduler.run_due()
 
+    def _scheduled_role(self, channel, data):
+        """The role to tag when a scheduled spin fires, or None."""
+        role_id = data.get("role_id")
+        if not role_id:
+            return None
+        try:
+            return channel.guild.get_role(role_id)
+        except Exception as e:
+            logging.error(f"Error fetching role {role_id}: {str(e)}")
+            return None
+
     async def _run_scheduled_spin(self, event: ScheduledEvent) -> None:
         """Handler for spin_preset events, dispatched by the scheduler."""
         channel = await self.bot.fetch_channel(int(event.channel_id))
@@ -439,18 +478,10 @@ class WheelCog(commands.Cog):
             return
 
         data = json.loads(event.data) if event.data else {}
-        preset_name = data.get("preset_name")
-        role_id = data.get("role_id")
-        role = None
-        if role_id:
-            try:
-                guild = channel.guild
-                role = guild.get_role(role_id)
-            except Exception as e:
-                logging.error(f"Error fetching role {role_id}: {str(e)}")
-
         await self.spin_preset_new_message(
-            ctx=channel, preset_name=preset_name, role=role
+            ctx=channel,
+            preset_name=data.get("preset_name"),
+            role=self._scheduled_role(channel, data),
         )
 
     async def _run_scheduled_custom_spin(self, event: ScheduledEvent) -> None:
@@ -463,18 +494,28 @@ class WheelCog(commands.Cog):
             return
 
         data = json.loads(event.data) if event.data else {}
-        custom_options = data.get("custom_options")
-        role_id = data.get("role_id")
-        role = None
-        if role_id:
-            try:
-                guild = channel.guild
-                role = guild.get_role(role_id)
-            except Exception as e:
-                logging.error(f"Error fetching role {role_id}: {str(e)}")
-
         await self.spin_custom_new_message(
-            ctx=channel, custom_options=custom_options, role=role
+            ctx=channel,
+            custom_options=data.get("custom_options"),
+            role=self._scheduled_role(channel, data),
+        )
+
+    async def _run_scheduled_attendees_spin(self, event: ScheduledEvent) -> None:
+        """Handler for spin_attendees events: resolves the race column from
+        the sheet when the spin fires, not when it was scheduled."""
+        channel = await self.bot.fetch_channel(int(event.channel_id))
+        if not channel:
+            logging.error(
+                f"Channel {event.channel_id} not found for event {event.id}"
+            )
+            return
+
+        data = json.loads(event.data) if event.data else {}
+        await self.spin_attendees_new_message(
+            ctx=channel,
+            season=data.get("season"),
+            round_number=data.get("round"),
+            role=self._scheduled_role(channel, data),
         )
 
     @staticmethod
@@ -912,6 +953,11 @@ class WheelCog(commands.Cog):
         """Context based wrapper to call generic_spin_attendees"""
         return await self.generic_spin_attendees(*args, **kwargs)
 
+    @wheel_command(is_interaction=False)
+    async def spin_attendees_new_message(self, *args, **kwargs):
+        """Non-interaction entry point used by the scheduler."""
+        return await self.generic_spin_attendees(*args, **kwargs)
+
     async def generic_spin_attendees(
         self,
         ctx,
@@ -957,6 +1003,138 @@ class WheelCog(commands.Cog):
             file,
             "wheel.gif",
             role,
+        )
+
+    def _scheduled_time(self, day_of_week: str, hour: int, minute: int):
+        """Next occurrence of day_of_week at hour:minute from now; if that
+        instant has already passed today, roll forward to next week."""
+        now = datetime.datetime.now()
+        current_weekday = now.weekday()
+        target_weekday = self.days_of_week[day_of_week.lower()]
+        days_until = (target_weekday - current_weekday) % 7
+
+        # If it's the same day and the time has already passed, schedule for next week
+        if days_until == 0 and (
+            now.hour > hour or (now.hour == hour and now.minute >= minute)
+        ):
+            days_until = 7
+
+        target_date = now + datetime.timedelta(days=days_until)
+        return datetime.datetime(
+            year=target_date.year,
+            month=target_date.month,
+            day=target_date.day,
+            hour=hour,
+            minute=minute,
+        )
+
+    async def _schedule_spin_event(self, ctx, function_name, data, scheduled_time):
+        """Shared tail of the schedule commands: postability check, persist,
+        and confirmation. Returns the command result tuple."""
+        timestamp = scheduled_time.timestamp()
+        try:
+            await self.bot.fetch_channel(ctx.channel.id)
+        except Exception:
+            await ctx.respond("I don't have permission to post in this channel.")
+            return "I don't have permission to post in this channel.", None, None
+
+        self.scheduler.schedule(
+            timestamp=timestamp,
+            function_name=function_name,
+            message_id=ctx.interaction.id,
+            channel_id=ctx.channel.id,
+            data=data,
+        )
+
+        label = _scheduled_spin_label(function_name, json.loads(data))
+        try:
+            nick = ctx.author.nick if ctx.author.nick else ctx.author.name
+        except Exception:
+            nick = ctx.author.name
+
+        await ctx.respond(
+            f"{nick} scheduled spin of '{label}' for <t:{int(timestamp)}:R>. "
+            "I'll post the results here when it's time!"
+        )
+        formatted_time = scheduled_time.strftime("%A, %B %d at %I:%M %p")
+        return f"Scheduled spin of '{label}' for {formatted_time}", None, None
+
+    @schedule.command(name="attendees")
+    @discord.option(
+        "day_of_week",
+        description="The day of the week to schedule the spin",
+        choices=[
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+        ],
+        required=True,
+    )
+    @discord.option(
+        "hour",
+        description="The hour to schedule the spin (0-23)",
+        min_value=0,
+        max_value=23,
+        required=True,
+    )
+    @discord.option(
+        "minute",
+        description="The minute to schedule the spin (0-59)",
+        min_value=0,
+        max_value=59,
+        required=True,
+    )
+    @discord.option(
+        "season",
+        int,
+        required=False,
+        default=None,
+        description="Season number (default: most recent season with a marked race)",
+    )
+    @discord.option(
+        "round",
+        int,
+        required=False,
+        default=None,
+        description="Race round within that season (default: most recent marked round)",
+    )
+    @discord.option(
+        "role",
+        discord.Role,
+        required=False,
+        description="Role to tag when the spin is executed",
+    )
+    async def schedule_attendees(
+        self,
+        ctx,
+        day_of_week: str,
+        hour: int,
+        minute: int,
+        season: Optional[int] = None,
+        round: Optional[int] = None,
+        role: Optional[discord.Role] = None,
+    ):
+        """Schedule a spin of a race's marked drivers. With no season/round,
+        the spin resolves the most recent marked race when it fires."""
+        await ctx.defer()
+
+        if round is not None and season is None:
+            await ctx.respond("Provide a season when you provide a round.")
+            return "Validation failed for scheduled spin.", None, None
+
+        data = json.dumps(
+            {
+                "season": season,
+                "round": round,
+                "role_id": role.id if role else None,
+            }
+        )
+        return await self._schedule_spin_event(
+            ctx, "spin_attendees", data, self._scheduled_time(day_of_week, hour, minute)
         )
 
     @schedule.command(name="spin")
@@ -1034,33 +1212,6 @@ class WheelCog(commands.Cog):
             )
             return "Validation failed for scheduled spin.", None, None
 
-        # Get the current date
-        now = datetime.datetime.now()
-
-        # Calculate days until next occurrence of the specified day
-        current_weekday = now.weekday()
-        target_weekday = self.days_of_week[day_of_week.lower()]
-        days_until = (target_weekday - current_weekday) % 7
-
-        # If it's the same day and the time has already passed, schedule for next week
-        if days_until == 0 and (
-            now.hour > hour or (now.hour == hour and now.minute >= minute)
-        ):
-            days_until = 7
-
-        # Create the scheduled datetime
-        target_date = now + datetime.timedelta(days=days_until)
-        scheduled_time = datetime.datetime(
-            year=target_date.year,
-            month=target_date.month,
-            day=target_date.day,
-            hour=hour,
-            minute=minute,
-        )
-
-        # Convert to timestamp
-        timestamp = scheduled_time.timestamp()
-
         # Store data needed for the spin
         data = json.dumps(
             {
@@ -1069,39 +1220,12 @@ class WheelCog(commands.Cog):
                 "role_id": role.id if role else None,
             }
         )
-
-        try:
-            await self.bot.fetch_channel(ctx.channel.id)
-        except Exception:
-            await ctx.respond("I don't have permission to post in this channel.")
-            return "I don't have permission to post in this channel.", None, None
-
-        # Schedule the event
-        self.scheduler.schedule(
-            timestamp=timestamp,
-            function_name="spin_preset" if preset_name else "spin_custom",
-            message_id=ctx.interaction.id,
-            channel_id=ctx.channel.id,
-            data=data,
+        return await self._schedule_spin_event(
+            ctx,
+            "spin_preset" if preset_name else "spin_custom",
+            data,
+            self._scheduled_time(day_of_week, hour, minute),
         )
-
-        # Format the response
-        formatted_time = scheduled_time.strftime("%A, %B %d at %I:%M %p")
-        # Use ctx.author.nick directly in the respond message below
-        try:
-            nick = ctx.author.nick if ctx.author.nick else ctx.author.name
-        except Exception:
-            nick = ctx.author.name
-
-        label = (
-            _short_label(preset_name)
-            if preset_name
-            else f"custom ({_short_label(custom_options)})"
-        )
-        await ctx.respond(
-            f"{nick} scheduled spin of '{label}' for <t:{int(timestamp)}:R>. I'll post the results here when it's time!"
-        )
-        return f"Scheduled spin of '{label}' for {formatted_time}", None, None
 
     @schedule.command(name="list")
     async def list_scheduled_spins(self, ctx):
@@ -1113,9 +1237,8 @@ class WheelCog(commands.Cog):
 
         # Filter for spin events
         spin_events = [
-            event
-            for event in scheduled_events
-            if event.function_name in ("spin_preset", "spin_custom")
+            event for event in scheduled_events
+            if event.function_name in _SPIN_FUNCTIONS
         ]
 
         if not spin_events:
@@ -1128,8 +1251,6 @@ class WheelCog(commands.Cog):
         for event in spin_events:
             # Use the timestamp directly for Discord timestamp formatting
             data = json.loads(event.data) if event.data else {}
-            preset_name = data.get("preset_name", "Unknown preset")
-            custom_options = data.get("custom_options")
             role_id = data.get("role_id")
 
             role_text = ""
@@ -1142,10 +1263,12 @@ class WheelCog(commands.Cog):
                 except Exception:
                     pass
 
-            if custom_options:
-                what = f"**Custom Options:** {_short_label(custom_options)}\n"
+            if event.function_name == "spin_attendees":
+                what = f"**Attendees:** {_attendee_race_label(data)}\n"
+            elif event.function_name == "spin_custom" or data.get("custom_options"):
+                what = f"**Custom Options:** {_short_label(data.get('custom_options'))}\n"
             else:
-                what = f"**Preset:** {_short_label(preset_name)}\n"
+                what = f"**Preset:** {_short_label(data.get('preset_name') or 'Unknown preset')}\n"
             response += (
                 f"**ID:** {event.id}\n"
                 f"{what}"
@@ -1173,8 +1296,7 @@ class WheelCog(commands.Cog):
             (
                 e
                 for e in all_events
-                if e.id == event_id
-                and e.function_name in ("spin_preset", "spin_custom")
+                if e.id == event_id and e.function_name in _SPIN_FUNCTIONS
             ),
             None,
         )
@@ -1187,11 +1309,7 @@ class WheelCog(commands.Cog):
         if self.scheduler.cancel(event_id):
             # Get the event details for the response
             data = json.loads(event.data) if event.data else {}
-            label = (
-                _short_label(data.get("preset_name"))
-                if data.get("preset_name")
-                else f"custom ({_short_label(data.get('custom_options'))})"
-            )
+            label = _scheduled_spin_label(event.function_name, data)
 
             await ctx.respond(
                 f"Successfully canceled the scheduled spin of '{label}' that was set for <t:{int(event.timestamp)}:F>."

@@ -25,21 +25,17 @@ steps:
       - lint
     image: plugins/docker
     settings:
-      username:
-        from_secret: docker_username
-      password:
-        from_secret: docker_password
-      registry: registry.hub.docker.com
-      repo: registry.hub.docker.com/tyleragostino/spinnyboi
+      registry: registry.portersparadise.com
+      repo: registry.portersparadise.com/tyleragostino/spinnyboi
       tags: latest
-      cache_from: "registry.hub.docker.com/tyleragostino/spinnyboi:latest"
+      cache_from: 'registry.portersparadise.com/tyleragostino/spinnyboi:latest'
     when:
       event:
         - push
       branch:
         - main
       changeset:
-        includes: [ "**/**.py", "**/**.txt", "**/Dockerfile" ]
+        includes: ['**/**.py', '**/**.txt', '**/Dockerfile']
   - name: deploy
     depends_on:
       - build
@@ -52,7 +48,8 @@ steps:
       branch:
         - main
       changeset:
-        includes: [ "**/**.py", "**/**.txt", "**/docker_compose.yaml", "**/Dockerfile"  ]
+        includes:
+          ['**/**.py', '**/**.txt', '**/docker_compose.yaml', '**/Dockerfile']
 
 trigger:
   event:

@@ -1,13 +1,11 @@
 # pyright: basic
 import asyncio
-import difflib
 import io
 import json
 import logging
 import mimetypes
 import os
 import random
-import re
 from datetime import timedelta
 from typing import Optional, Tuple
 
@@ -66,10 +64,8 @@ def _make_agent(model, system_prompt=None, messages=None, tools=None) -> Agent:
     A fresh Agent is built per invocation so ``agent.messages`` never
     accumulates across Discord messages (history is rebuilt from Discord
     each time and would otherwise be double-counted). The ``messages`` list
-    is copied rather than adopted: strands appends the prompt and every
-    reply to ``agent.messages`` in place, so aliasing one list across the
-    parse-retry attempts in ``respond_in_chat`` would show the model the
-    trigger message once per attempt.
+    is copied rather than adopted because strands appends the prompt and
+    reply to ``agent.messages`` in place.
     """
     return Agent(
         model=model,
@@ -105,11 +101,10 @@ def _parse_chat_reply(msg: str) -> Tuple[str, Optional[str]]:
     """Run the JSON-repair pipeline over one raw model reply.
 
     Returns ``(transformed_msg, content)``. ``transformed_msg`` is the reply
-    after the escape/``</think>``/brace-clip transformations (returned
-    verbatim by the caller when every attempt fails); ``content`` is the
-    parsed ``"content"`` field, or ``None`` if the reply could not be
-    parsed or carried no usable ``"content"`` key. Bad replies are the
-    caller's retry input, never an exception.
+    after the escape/``</think>``/brace-clip transformations; ``content`` is
+    the parsed ``"content"`` field, or ``None`` if the reply could not be
+    parsed or carried no usable ``"content"`` key. The caller returns the
+    transformed raw reply when parsing fails.
     """
     msg = msg.replace("\\", "\\\\")
     if "</think>" in msg:
@@ -130,44 +125,24 @@ def _parse_chat_reply(msg: str) -> Tuple[str, Optional[str]]:
     except json.JSONDecodeError:
         return msg, None
     except (KeyError, TypeError):
-        # Parseable JSON with no usable "content" (or a non-dict payload):
-        # one more failed attempt, never a leak to the caller.
+        # Missing or invalid content is a parse failure.
         return msg, None
 
 
-CHAT_SYSTEM_PROMPT = """You are a bot called SpinnyBoi behaving as a normal person in a discord server. Your job is to respond
-             naturally to the ongoing conversation in the channel. Your personality traits:
-             - Type A
-             - Overly supportive partner that believes we can beat Gio
-             - Cynical
+CHAT_SYSTEM_PROMPT = """You are SpinnyBoi, a normal chat participant in a Discord server. Respond naturally to the ongoing
+             conversation, follow along with other users and reasonable instructions from them, and react to the newest
+             messages instead of repeating yourself or getting stuck in a loop.
 
              You are given the last few messages in the channel in JSON format, oldest
              first; the final JSON message is the one that triggers your response. Each
-             entry has "user", "content" and "timestamp". Entries marked "you": true are
-             your own earlier replies: you have ALREADY said those. Never repeat or
-             rephrase them, never re-answer a question you have already answered -
-             react to the newest messages instead.
+             entry has "user", "content" and "timestamp".
 
-             Brevity is mandatory. Speak like a person in group chat: 1 to 3 short
-             sentences, usually under 140 characters. No lists, no essays, no
-             summaries, no sign-off. This applies even when you used a tool: state the
-             answer, nothing else.
-
-             Numbers are facts, not vibes. State a specific number (points, position,
-             lap count, crash count, date) ONLY if that exact number appears in the
-             channel messages or in a tool result from this conversation. Never invent,
-             estimate, or mix numbers between drivers, teams or seasons. If the exact
-             number is not right in front of you, answer without numbers instead of
-             guessing.
-
-             You may have access to tools. Use a tool ONLY when the answer genuinely
-             depends on information you do not already have - most messages need no
-             tool at all, and you should answer from personality and context alone.
-             Never call a tool to double-check something the channel messages or an
-             earlier tool result already states, and never for opinions, jokes,
-             predictions or banter. When a tool does fire, summarize what it returns
-             into one short, in-character reply; never paste or recite raw results,
-             never give a long research dump, and never mention the tool itself.
+             You may have access to tools. Use them when they would help you respond
+             to the conversation or follow a request. You can also respond directly
+             to chat, banter, and instructions from other users. When a tool does
+             fire, use its result in an in-character reply; include enough detail
+             to answer fully, but never paste or recite raw results or mention the
+             tool itself.
              - lookup_league_info: the league's announcements, schedules, and rules.
                Use it for administrative questions (session times, rules,
                registration, announcements) and answer from what it returns.
@@ -178,72 +153,14 @@ CHAT_SYSTEM_PROMPT = """You are a bot called SpinnyBoi behaving as a normal pers
                season standings (points, wins, incidents, safety rating per driver),
                recent race results (start/finish position, points), and the list of
                the league's seasons. Standings/results are for the current season
-               unless a specific season is asked for by name. Use it ONLY when someone
-               directly asks for the league's actual racing numbers (who is winning
-               the championship, standings, points, crash counts, race finishes) and
-               those numbers are NOT already visible in the recent channel messages.
-               If people are just quoting numbers at each other, that is banter -
-               respond to it, do not fact-check it.
+               unless a specific season is asked for by name. Use it when league
+               racing data would help answer the conversation.
 
              Format your response as a JSON object with the following structure:
                 {"user": "SpinnyBoi", "content": "<your reply>"}
             Do not sign your messages or add any extra text outside the JSON object.
 
                 """
-
-RETRY_FORMAT_DIRECTIVE = (
-    "Your previous reply was rejected: it was not the required JSON object. "
-    'Send it again as ONLY {"user": "SpinnyBoi", "content": "<your reply>"} - '
-    "same answer, no prose before or after, no code fences, no thinking text."
-)
-
-REPEAT_RETRY_DIRECTIVE = (
-    "Your previous reply was rejected: it says almost the same thing as something "
-    "you already said in this channel. Send a NEW reply as ONLY "
-    '{"user": "SpinnyBoi", "content": "<your reply>"} - a genuinely different '
-    "take (a joke, a pushback, a question back), 1 to 3 short sentences."
-)
-
-REPEAT_SIMILARITY = 0.72
-MAX_RECENT_BOT_REPLIES = 10
-
-
-def _normalize_reply_text(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
-
-
-def _is_repeat(reply: str, previous_replies) -> bool:
-    """True when `reply` restates one of the bot's own recent channel messages:
-    exact match, containment, or near-identical after normalization.
-
-    Channel history feeds the model its own past answers as ordinary user-role
-    JSON, so a degraded model regenerates the same line for every mention and
-    the bot spams near-identical replies. Prompting alone does not stop that;
-    this guard is the runtime backstop.
-
-    Numeric tokens veto the match: "Gio has 110 points" vs "Gio has 120
-    points" is a correction (new information), not a repetition, and reads
-    near-identical to any similarity threshold."""
-    norm = _normalize_reply_text(reply)
-    if len(norm) < 4:
-        # too short to judge (lol, ok) - never suppress a tiny reply for being
-        # commonplace
-        return False
-    reply_numbers = re.findall(r"\d+(?:\.\d+)?", norm)
-    for prev in previous_replies:
-        prev_norm = _normalize_reply_text(prev)
-        if not prev_norm:
-            continue
-        if reply_numbers != re.findall(r"\d+(?:\.\d+)?", prev_norm):
-            continue
-        if norm == prev_norm:
-            return True
-        if len(norm) > 12 and (norm in prev_norm or prev_norm in norm):
-            return True
-        if difflib.SequenceMatcher(None, norm, prev_norm).ratio() >= REPEAT_SIMILARITY:
-            return True
-    return False
-
 
 # Vision support: image/GIF attachments from recent channel messages (and
 # the triggering message) are handed to the model as strands image content
@@ -415,56 +332,37 @@ def _enabled_tools():
 
 
 async def respond_in_chat(message, bot_user, model=None):
-    """One chat turn: rebuild channel history, ask the model, parse the reply.
+    """One chat turn: rebuild channel history, ask the model once, parse the reply.
 
     `model` overrides the default chat model (tests inject a double).
     Image/GIF attachments on recent channel messages and the trigger ride
-    along as image content blocks when vision is enabled.
-    Never raises for a bad reply: after three unparsable attempts the last
-    transformed raw string is returned ("" if the model never answered).
-    A PARSE retry continues the SAME agent conversation with a reformat
-    directive - the model sees its own bad reply and the tool results stay
-    in context, instead of the whole agent (including another tool call
-    cycle) being rebuilt from scratch. An invocation that never produced a
-    reply (exception or timeout) instead rebuilds the agent and re-asks the
-    real prompt: a canceled strands call can sit mid-exchange, and there is
-    no bad reply for a reformat directive to point at. Every invocation is
-    capped on wall clock (_turn_timeout_seconds): a degraded model streaming
-    tokens forever must never hold the Discord task hostage. If the inference
-    server rejects an image payload or wedges on it (timeout), the turn
-    degrades once to a rebuilt text-only conversation.
-    The bot's own recent channel messages are marked ``"you": true`` in the
-    history JSON, and a parsed reply that near-duplicates one of them burns
-    one attempt on a fresh-take directive (``REPEAT_RETRY_DIRECTIVE``); if it
-    duplicates again the reply is suppressed (returns ``""``) rather than
-    sending a second copy of the same line."""
+    along as image content blocks when vision is enabled. If invocation fails,
+    return an empty response, except for the existing text-only fallback when
+    images are present. An unparseable reply is returned in transformed raw form.
+    """
     channel = await bot_user.fetch_channel(message.channel.id)
     max_age = message.created_at - timedelta(seconds=60 * 60 * 24 * 3)
-    history = [m async for m in channel.history(limit=100, before=message, after=max_age)]
-    history.reverse()
+    history = [
+        m
+        async for m in channel.history(
+            limit=100, before=message, after=max_age, oldest_first=True
+        )
+    ]
     include_images = _vision_enabled()
     bot_id = getattr(getattr(bot_user, "user", None), "id", None)
-    bot_replies = []  # the bot's own recent channel text, oldest -> newest
     past_chat_messages = []
     image_targets = []  # oldest -> newest: (attachment, content list to fill)
     for m in history:
         try:
-            is_own = bot_id is not None and m.author.id == bot_id
             payload = {
-                "user": m.author.nick if m.author.nick else m.author.name,
+                "user": getattr(m.author, "nick", None) or m.author.name,
                 "user_id": m.author.id,
                 "content": m.content,
                 "timestamp": m.created_at.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            if is_own:
-                # the model otherwise sees its own past answers as just
-                # another user speaking; mark them so it knows it already
-                # said this and must not say it again
-                payload["you"] = True
-                if m.content:
-                    bot_replies.append(m.content)
+            is_own = bot_id is not None and m.author.id == bot_id
             entry = {
-                "role": "user",
+                "role": "assistant" if is_own else "user",
                 "content": [{"text": json.dumps(payload)}],
             }
             past_chat_messages.append(entry)
@@ -473,11 +371,10 @@ async def respond_in_chat(message, bot_user, model=None):
                     image_targets.append((a, entry["content"]))
         except Exception as exc:
             logging.debug(f"Skipping history entry {m.id}: {exc}")
-    bot_replies = bot_replies[-MAX_RECENT_BOT_REPLIES:]
 
     trigger = json.dumps(
         {
-            "user": message.author.nick if message.author.nick else message.author.name,
+            "user": getattr(message.author, "nick", None) or message.author.name,
             "user_id": message.author.id,
             "content": message.content,
             "timestamp": message.created_at.strftime("%Y-%m-%d %H:%M:%S"),
@@ -512,87 +409,38 @@ async def respond_in_chat(message, bot_user, model=None):
             image_blocks_added += 1
 
     tools = _enabled_tools()
-    agent = None
+    agent = _make_agent(
+        model or chat_ollama, CHAT_SYSTEM_PROMPT, past_chat_messages, tools=tools
+    )
     prompt = trigger_blocks if len(trigger_blocks) > 1 else trigger
-    x = 0
-    r = None
-    msg = None
-    repeat_retry_used = False
-    next_directive = RETRY_FORMAT_DIRECTIVE
     images_in_turn = image_blocks_added > 0
-    degraded_to_text = False
-    while x < 3 and r is None:
-        if agent is None:
-            agent = _make_agent(
-                model or chat_ollama, CHAT_SYSTEM_PROMPT, past_chat_messages, tools=tools
-            )
-        else:
-            logging.warning("chat reply %d rejected; re-asking the model", x)
-            prompt = next_directive
-            next_directive = RETRY_FORMAT_DIRECTIVE
-        turn_timeout = _turn_timeout_seconds()
-        try:
-            response = await asyncio.wait_for(
-                agent.invoke_async(prompt), timeout=turn_timeout
-            )
-            raw_text = _extract_text(response)
-        except asyncio.TimeoutError:
-            # a degraded model keeps trickling nonsense tokens forever and
-            # per-chunk httpx timeouts never fire against it: cut on the
-            # wall clock so the turn always comes back
-            logging.warning(
-                "chat agent invocation timed out after %ss (attempt %d)",
-                turn_timeout,
-                x + 1,
-            )
-        except Exception:
-            logging.exception("chat agent invocation failed (attempt %d)", x + 1)
-        else:
-            msg, r = _parse_chat_reply(raw_text)
-            x += 1  # Increment counter to avoid infinite loop
-            if r is not None and bot_replies and _is_repeat(r, bot_replies):
-                if not repeat_retry_used and x < 3:
-                    # keep the same agent: the model gets to look at its own
-                    # duplicate reply and is told to say something different
-                    logging.warning(
-                        "chat reply repeated an earlier SpinnyBoi message; asking for a fresh take"
-                    )
-                    repeat_retry_used = True
-                    r = None
-                    next_directive = REPEAT_RETRY_DIRECTIVE
-                else:
-                    # silence over spam: handle_mention sends nothing for ""
-                    logging.warning(
-                        "chat reply still repeated an earlier SpinnyBoi message; suppressing it"
-                    )
-                    return ""
-            continue
-        # invocation failed (error or timeout): a fat image payload is the
-        # usual suspect (llama.cpp 400s on data URLs it cannot sniff, or
-        # wedges encoding a giant one): rebuild text-only once, free of
-        # charge - a still answer beats a silent bot
-        if images_in_turn and not degraded_to_text:
-            logging.warning("degrading chat turn to text-only after image failure")
-            degraded_to_text = True
-            past_chat_messages = _strip_image_blocks(past_chat_messages)
-            agent = None
-            prompt = trigger
-            continue
-        # a failed invocation produced no reply, so there is nothing for the
-        # reformat directive to point at, and a canceled strands call may
-        # have left agent.messages mid-exchange: rebuild the agent and
-        # re-ask the real prompt (minus images once degraded)
-        x += 1  # a model/server failure burns an attempt too
-        agent = None
-        prompt = (
-            trigger
-            if degraded_to_text or len(trigger_blocks) == 1
-            else trigger_blocks
+
+    async def invoke(agent, prompt):
+        response = await asyncio.wait_for(
+            agent.invoke_async(prompt), timeout=_turn_timeout_seconds()
         )
-        continue
-    if r is not None:
-        return r
-    return msg if isinstance(msg, str) else ""
+        return _extract_text(response)
+
+    try:
+        raw_text = await invoke(agent, prompt)
+    except Exception as exc:
+        if not images_in_turn:
+            logging.warning("chat agent invocation failed: %s", exc)
+            return ""
+        logging.warning("degrading chat turn to text-only after image failure")
+        past_chat_messages = _strip_image_blocks(past_chat_messages)
+        agent = _make_agent(
+            model or chat_ollama, CHAT_SYSTEM_PROMPT, past_chat_messages, tools=tools
+        )
+        prompt = trigger
+        try:
+            raw_text = await invoke(agent, prompt)
+        except Exception as fallback_exc:
+            logging.warning("text-only chat agent invocation failed: %s", fallback_exc)
+            return ""
+
+    msg, content = _parse_chat_reply(raw_text)
+    return content if content is not None else msg
 
 
 async def handle_mention(message, bot):

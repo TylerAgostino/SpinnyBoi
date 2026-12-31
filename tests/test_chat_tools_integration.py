@@ -248,12 +248,10 @@ class GracefulFallbackTests(unittest.IsolatedAsyncioTestCase):
         _, kwargs = make_agent.call_args
         self.assertEqual(kwargs["tools"], [])
 
-    async def test_prompt_guidance_covers_all_tools_and_restraint(self):
+    async def test_prompt_guidance_covers_all_tools(self):
         p = ChatHandler.CHAT_SYSTEM_PROMPT
         for name in ("lookup_league_info", "lookup_web_topic", "get_simracerhub_stats"):
             self.assertIn(name, p)
-        self.assertIn("ONLY", p)  # tools only when relevant
-        self.assertIn("research dump", p)  # no long research dumps
 
 
 def socket_timeout():

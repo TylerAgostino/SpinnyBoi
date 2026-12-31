@@ -6,16 +6,15 @@ constructed), so no LLM or Discord connection is required.
 Run: python -m unittest tests.test_ChatHandler_unit
 """
 import asyncio
-import contextlib
 import datetime
 import io
-import json
 import os
 import struct
 import unittest
 import zlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
 from PIL import Image
 
 from modules import ChatHandler
@@ -53,18 +52,18 @@ def make_attachment(content_type="image/png", data=b"PNGBYTES", size=None):
     return a
 
 
-def make_discord_message(content="hello", nick="tyler", name="tyler_l", attachments=None, author_id=123):
+def make_discord_message(content="hello", nick="tyler", name="tyler_l", attachments=None):
     m = MagicMock()
     m.author.nick = nick
     m.author.name = name
-    m.author.id = author_id
+    m.author.id = 123
     m.content = content
     m.created_at = datetime.datetime(2026, 1, 2, 3, 4, 5)
     m.attachments = list(attachments or [])
     return m
 
 
-def make_bot_user(history_messages, user_id=999):
+def make_bot_user(history_messages):
     channel = MagicMock()
 
     class HistIter:
@@ -81,7 +80,7 @@ def make_bot_user(history_messages, user_id=999):
 
     channel.history = MagicMock(side_effect=lambda **kw: HistIter(list(history_messages)))
     bot = MagicMock()
-    bot.user.id = user_id
+    bot.user.id = 999
     bot.fetch_channel = AsyncMock(return_value=channel)
     return bot
 
@@ -221,28 +220,16 @@ class RespondInChatTests(unittest.IsolatedAsyncioTestCase):
         _, kwargs = make_agent.call_args
         self.assertEqual(kwargs["tools"], [])
 
-    async def test_retries_up_to_three_then_returns_raw(self):
+    async def test_unparseable_reply_returns_raw_after_one_attempt(self):
         trigger = make_discord_message("hey")
         bot = make_bot_user([])
-        agent = fake_agent(["garbage one", "garbage two", "garbage three"])
+        agent = fake_agent(["garbage"])
         with patch.object(ChatHandler, "_make_agent", return_value=agent), \
              patch.object(ChatHandler, "get_simracerhub", return_value=None):
             out = await ChatHandler.respond_in_chat(trigger, bot)
-        self.assertEqual(agent.invoke_async.await_count, 3)
-        # Never raises; last transformed raw string is returned.
+        self.assertEqual(agent.invoke_async.await_count, 1)
         self.assertIsInstance(out, str)
         self.assertIn("garbage", out)
-
-    async def test_second_attempt_success(self):
-        trigger = make_discord_message("hey")
-        bot = make_bot_user([])
-        agent = fake_agent(
-            ["not json", '{"user": "SpinnyBoi", "content": "second try works"}']
-        )
-        with patch.object(ChatHandler, "_make_agent", return_value=agent):
-            out = await ChatHandler.respond_in_chat(trigger, bot)
-        self.assertEqual(out, "second try works")
-        self.assertEqual(agent.invoke_async.await_count, 2)
 
     async def test_history_fetched_once(self):
         trigger = make_discord_message("hey")
@@ -254,6 +241,54 @@ class RespondInChatTests(unittest.IsolatedAsyncioTestCase):
         channel = bot.fetch_channel.return_value
         self.assertEqual(bot.fetch_channel.await_count, 1)
         self.assertEqual(channel.history.call_count, 1)
+        self.assertTrue(channel.history.call_args.kwargs["oldest_first"])
+
+    async def test_history_roles_match_authors_in_channel_order(self):
+        first = make_discord_message("first", nick="a")
+        own = make_discord_message("own reply", nick="SpinnyBoi")
+        own.author.id = 999
+        last = make_discord_message("last", nick="b")
+        bot = make_bot_user([first, own, last])
+        agent = fake_agent(['{"content": "response"}'])
+        with patch.object(ChatHandler, "_make_agent", return_value=agent) as make_agent, \
+             patch.object(ChatHandler, "get_league_memory", return_value=None), \
+             patch.object(ChatHandler, "get_web_lookup", return_value=None), \
+             patch.object(ChatHandler, "get_simracerhub", return_value=None):
+            await ChatHandler.respond_in_chat(make_discord_message("trigger"), bot)
+        entries = make_agent.call_args.args[2]
+        self.assertEqual(
+            [entry["role"] for entry in entries], ["user", "assistant", "user"]
+        )
+        self.assertIn("first", entries[0]["content"][0]["text"])
+        self.assertIn("own reply", entries[1]["content"][0]["text"])
+        self.assertIn("last", entries[2]["content"][0]["text"])
+
+    async def test_user_authors_without_nick_are_not_dropped(self):
+        user = discord.User(
+            state=MagicMock(),
+            data={
+                "id": 123,
+                "username": "tyler",
+                "discriminator": "0001",
+                "avatar": None,
+            },
+        )
+        trigger = make_discord_message("hey")
+        trigger.author = user
+        history_message = make_discord_message("earlier")
+        history_message.author = user
+        bot = make_bot_user([history_message])
+        agent = fake_agent(['{"content": "ok"}'])
+        with patch.object(ChatHandler, "_make_agent", return_value=agent) as make_agent, \
+             patch.object(ChatHandler, "get_league_memory", return_value=None), \
+             patch.object(ChatHandler, "get_web_lookup", return_value=None), \
+             patch.object(ChatHandler, "get_simracerhub", return_value=None):
+            out = await ChatHandler.respond_in_chat(trigger, bot)
+        self.assertEqual(out, "ok")
+        entries = make_agent.call_args.args[2]
+        self.assertEqual(len(entries), 1)
+        self.assertIn('"user": "tyler"', entries[0]["content"][0]["text"])
+        self.assertIn('"user": "tyler"', agent.invoke_async.call_args.args[0])
 
     async def test_model_injected_into_agent(self):
         trigger = make_discord_message("hey")
@@ -266,40 +301,7 @@ class RespondInChatTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-    async def test_parse_retries_continue_the_same_conversation(self):
-        """A failed parse must not rebuild the agent from scratch: retries
-        continue the same conversation with the reformat directive, so the
-        model sees its own bad reply and any tool results stay in context
-        instead of another full tool cycle."""
-        trigger = make_discord_message("hey bot")
-        bot = make_bot_user([make_discord_message("past note", nick="someone")])
-        agent = fake_agent(
-            [
-                "garbage not json",
-                '{"user": "SpinnyBoi"}',
-                '{"user": "SpinnyBoi", "content": "finally"}',
-            ]
-        )
-        with patch.object(ChatHandler, "_make_agent", return_value=agent) as make_agent, \
-             patch.object(ChatHandler, "get_league_memory", return_value=None), \
-             patch.object(ChatHandler, "get_web_lookup", return_value=None), \
-             patch.object(ChatHandler, "get_simracerhub", return_value=None):
-            out = await ChatHandler.respond_in_chat(trigger, bot)
-        self.assertEqual(out, "finally")
-        self.assertEqual(make_agent.call_count, 1)
-        self.assertEqual(agent.invoke_async.await_count, 3)
-        first_prompt = agent.invoke_async.call_args_list[0].args[0]
-        self.assertIn("hey bot", first_prompt)
-        for retry_call in agent.invoke_async.call_args_list[1:]:
-            directive = retry_call.args[0]
-            self.assertNotIn("hey bot", directive)
-            self.assertIn("JSON", directive)
-        # the caller's history list stayed pristine (one history message,
-        # never the trigger nor any reply appended to it)
-        history = make_agent.call_args.args[2]
-        self.assertEqual(len(history), 1)
-
-    async def test_agent_failures_without_images_burn_attempts(self):
+    async def test_agent_failure_returns_empty_after_one_attempt(self):
         agent = MagicMock()
         agent.invoke_async = AsyncMock(side_effect=RuntimeError("model down"))
         trigger = make_discord_message("hey")
@@ -307,28 +309,7 @@ class RespondInChatTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ChatHandler, "_make_agent", return_value=agent):
             out = await ChatHandler.respond_in_chat(trigger, bot)
         self.assertEqual(out, "")
-        self.assertEqual(agent.invoke_async.await_count, 3)
-
-    async def test_invocation_failure_rebuilds_agent_and_reasks_trigger(self):
-        """A failed invocation answered nothing, so a reformat directive has
-        no bad reply to point at and a canceled strands agent may sit
-        mid-exchange: a fresh agent must get the real prompt."""
-        bad = MagicMock()
-        bad.invoke_async = AsyncMock(side_effect=RuntimeError("connection reset"))
-        good = fake_agent(['{"user": "SpinnyBoi", "content": "second try"}'])
-        trigger = make_discord_message("hey there")
-        bot = make_bot_user([])
-        with patch.object(ChatHandler, "_make_agent", side_effect=[bad, good]) as make_agent, \
-             patch.object(ChatHandler, "get_league_memory", return_value=None), \
-             patch.object(ChatHandler, "get_web_lookup", return_value=None), \
-             patch.object(ChatHandler, "get_simracerhub", return_value=None):
-            out = await ChatHandler.respond_in_chat(trigger, bot)
-        self.assertEqual(out, "second try")
-        self.assertEqual(make_agent.call_count, 2)
-        retry_prompt = good.invoke_async.call_args.args[0]
-        self.assertIn("hey there", retry_prompt)
-        # reformat directives are for parse retries only
-        self.assertNotIn("JSON", retry_prompt)
+        self.assertEqual(agent.invoke_async.await_count, 1)
 
     async def test_bad_history_entry_skipped_with_debug_log(self):
         """One poison history message must not sink the scan: the entry is
@@ -356,10 +337,10 @@ class RespondInChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "yo")
         entries = make_agent.call_args.args[2]
         self.assertEqual(len(entries), 2)
-        # channel history arrives newest-first and is reversed by the scan,
-        # so the fake's insertion order flips on the way into the prompt
-        self.assertIn("good after", entries[0]["content"][0]["text"])
-        self.assertIn("good before", entries[1]["content"][0]["text"])
+        # The channel iterator is explicitly oldest-first; preserve that order
+        # when passing context to the agent.
+        self.assertIn("good before", entries[0]["content"][0]["text"])
+        self.assertIn("good after", entries[1]["content"][0]["text"])
         skip_logs = [r for r in logs.output if "Skipping history entry 999" in r]
         self.assertTrue(skip_logs, "skipped entry must be debug-logged")
         self.assertIn("tombstoned author", skip_logs[0])
@@ -370,95 +351,6 @@ class RespondInChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(agent.messages, history)
         agent.messages.append({"role": "user", "content": [{"text": "trigger"}]})
         self.assertEqual(len(history), 1)
-
-
-class RepeatGuardUnitTests(unittest.TestCase):
-    def test_exact_and_near_matches(self):
-        prior = ["you'll never catch Gio, we own this season"]
-        self.assertTrue(ChatHandler._is_repeat("you'll never catch Gio, we own this season", prior))
-        # punctuation/case-insensitive and near-identical both count
-        self.assertTrue(ChatHandler._is_repeat("You'll never catch Gio!! We own this season.", prior))
-        # a strict prefix of a longer past message counts too
-        self.assertTrue(ChatHandler._is_repeat("you'll never catch Gio", prior))
-
-    def test_genuinely_different_reply_is_not_a_repeat(self):
-        prior = ["you'll never catch Gio, we own this season"]
-        self.assertFalse(ChatHandler._is_repeat("registration closes Friday, do it now", prior))
-
-    def test_tiny_replies_are_never_suppressed(self):
-        self.assertFalse(ChatHandler._is_repeat("lol", ["lol ok fine"]))
-
-    def test_corrected_number_is_not_a_repeat(self):
-        # a fix is new information, not spam: "110" -> "120" reads ~0.94
-        # similar to any threshold and must survive
-        prior = ["gio has 110 points right now"]
-        self.assertFalse(ChatHandler._is_repeat("Gio has 120 points right now", prior))
-        # adding or removing a number is new information too
-        self.assertFalse(ChatHandler._is_repeat("Gio has 120 points right now, 12 ahead", prior))
-        self.assertFalse(ChatHandler._is_repeat("Gio has points right now", prior))
-        # same numbers, restated: still a repeat
-        self.assertTrue(ChatHandler._is_repeat("Gio has 110 points right now!!", prior))
-
-
-class BotReplyRepeatSuppressionTests(unittest.IsolatedAsyncioTestCase):
-    @staticmethod
-    def _tool_patches():
-        return [
-            patch.object(ChatHandler, "get_league_memory", return_value=None),
-            patch.object(ChatHandler, "get_web_lookup", return_value=None),
-            patch.object(ChatHandler, "get_simracerhub", return_value=None),
-        ]
-
-    def _respond_ctx(self, stack, agent):
-        make_agent = stack.enter_context(
-            patch.object(ChatHandler, "_make_agent", return_value=agent)
-        )
-        for p in self._tool_patches():
-            stack.enter_context(p)
-        return make_agent
-
-    async def test_own_history_entry_is_marked_you(self):
-        own = make_discord_message("we got this", nick="SpinnyBoi", author_id=999)
-        other = make_discord_message("we got this", nick="tyler", author_id=123)
-        bot = make_bot_user([own, other])
-        agent = fake_agent(['{"content": "different fresh line"}'])
-        with contextlib.ExitStack() as stack:
-            make_agent = self._respond_ctx(stack, agent)
-            out = await ChatHandler.respond_in_chat(make_discord_message("@SpinnyBoi yo"), bot)
-        self.assertEqual(out, "different fresh line")
-        entries = make_agent.call_args.args[2]
-        payloads = [json.loads(e["content"][0]["text"]) for e in entries]
-        # one entry marked as the bot's own, the other not
-        marks = sorted(p.get("you", False) for p in payloads)
-        self.assertEqual(marks, [False, True])
-
-    async def test_duplicate_reply_gets_one_fresh_take_then_returns(self):
-        own = make_discord_message("you'll never catch Gio, we own this season", nick="SpinnyBoi", author_id=999)
-        bot = make_bot_user([own])
-        agent = fake_agent(
-            [
-                '{"user": "SpinnyBoi", "content": "you will never catch Gio - we own this season!"}',
-                '{"user": "SpinnyBoi", "content": "bold words for someone on a 3-race hot streak"}',
-            ]
-        )
-        with contextlib.ExitStack() as stack:
-            self._respond_ctx(stack, agent)
-            out = await ChatHandler.respond_in_chat(make_discord_message("@SpinnyBoi thoughts?"), bot)
-        self.assertEqual(out, "bold words for someone on a 3-race hot streak")
-        self.assertEqual(agent.invoke_async.await_count, 2)
-        second_prompt = agent.invoke_async.call_args_list[1].args[0]
-        self.assertIn("already said", second_prompt)
-
-    async def test_second_duplicate_is_suppressed(self):
-        own = make_discord_message("you'll never catch Gio, we own this season", nick="SpinnyBoi", author_id=999)
-        bot = make_bot_user([own])
-        dup = '{"user": "SpinnyBoi", "content": "you will never catch Gio, we own this season"}'
-        agent = fake_agent([dup, dup])
-        with contextlib.ExitStack() as stack:
-            self._respond_ctx(stack, agent)
-            out = await ChatHandler.respond_in_chat(make_discord_message("@SpinnyBoi again"), bot)
-        self.assertEqual(out, "")
-        self.assertEqual(agent.invoke_async.await_count, 2)
 
 
 class DecompressionBombTests(unittest.IsolatedAsyncioTestCase):
@@ -635,8 +527,7 @@ class VisionPassThroughTests(unittest.IsolatedAsyncioTestCase):
         second = make_agent.call_args_list[1].args[2]
         self.assertTrue(any(any("image" in b for b in e["content"]) for e in first))
         self.assertFalse(any(any("image" in b for b in e["content"]) for e in second))
-        # a rebuilt text-only turn gets the plain trigger, not the reformat
-        # directive - an image failure is not a format failure
+        # a rebuilt text-only turn gets the plain trigger without images.
         self.assertIsInstance(good.invoke_async.call_args.args[0], str)
         self.assertNotIn("rejected", good.invoke_async.call_args.args[0])
 
@@ -847,7 +738,7 @@ class InvocationTimeoutTests(unittest.IsolatedAsyncioTestCase):
             patch.object(ChatHandler, "get_simracerhub", return_value=None),
         ]
 
-    async def test_timeout_burns_attempts_and_returns(self):
+    async def test_timeout_returns_after_one_attempt(self):
         agent = stuck_agent()
         trigger = make_discord_message("hey")
         bot = make_bot_user([])
@@ -856,7 +747,7 @@ class InvocationTimeoutTests(unittest.IsolatedAsyncioTestCase):
              self._tool_patches()[0], self._tool_patches()[1], self._tool_patches()[2]:
             out = await ChatHandler.respond_in_chat(trigger, bot)
         self.assertEqual(out, "")
-        self.assertEqual(agent.invoke_async.await_count, 3)
+        self.assertEqual(agent.invoke_async.await_count, 1)
 
     async def test_timeout_on_image_turn_degrades_to_text_only(self):
         stuck = stuck_agent()
